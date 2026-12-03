@@ -4941,3 +4941,31 @@ Reviewing the design and inspecting the branch `feat/universal-ai-pipelines-and-
 
 ### Outcome & Line-by-Line Audit
 A strict rule for this branch was checking every subagent contribution line by line rather than trusting test summaries. That audit paid off immediately by catching a duplicate helper in `dispatcher.rs` and ensuring clean module splits across `cv_ops/` and `script_runtime/`. Formatting, all workspace unit/integration/lint suites under `RUSTFLAGS='-D warnings'` and Resource Guard (`-j 1`), and full plugin catalog validation all pass cleanly.
+
+---
+
+## [2026-12-04 01:15] Chapter 142: Safe ONNX Runtime Loader for Linux/macOS, Single-Instance IPC & Native Wayland Fixes (SPEC-009 / BUG-133)
+
+*Time: December 4, 2026, 01:15 (~40 minutes)*
+
+Testing **PhotoCraft Companion** on Fedora KDE (native Wayland) and auditing the macOS packaging scripts surfaced four platform-level issues that remained hidden on Windows. Left unaddressed, AI plugins aborted with `SIGABRT` when no local ONNX Runtime shared library was present, repeated launches spawned duplicate processes, the Linux tray icon stayed unresponsive, and Wayland windows lacked icons or left ghost surfaces when minimized to tray.
+
+### Root Causes
+1. **Blind `ort::init()` in `ai_engine/src/loader.rs`:** When `libonnxruntime.so` / `libonnxruntime.dylib` was missing on disk, the loader fell back to `ort::init()`, triggering a hard `SIGABRT` inside `ort::setup_api()` instead of returning a structured error. Meanwhile, `scripts/package_release.sh` did not download or bundle ONNX Runtime for Linux or macOS at all.
+2. **No Single-Instance Lock or `--daemon` Wakeup:** Launching a second binary spawned a duplicate process, while the `--daemon` loop slept for `500 ms` and handled only `tray_exit`, ignoring `tray_toolbar`, `tray_manager`, and left-clicks.
+3. **Unpumped GTK Event Queue on Linux:** Without draining `gtk::main_iteration_do(false)` on the main thread, `libappindicator3` / `tray-icon` could not register or service tray events in either `--daemon` or `eframe` mode.
+4. **Missing Wayland App Identity & Minimize Handling:** Without `.with_app_id("photocraft-companion")`, `StartupWMClass=photocraft-companion`, and a user `.desktop` entry, the Wayland compositor could not match windows to the app icon, and sending only `Visible(false)` left a ghost window on hide.
+
+### What Was Implemented
+1. **Safe Loader & Packaging (`crates/ai_engine/src/loader.rs`, `tests.rs`, `scripts/package_release.sh`)**:
+   - Extracted pure helpers `onnxruntime_search_candidates()` and `find_onnxruntime_in_candidates()` covering `ORT_DYLIB_PATH`, `exe_dir`, `Contents/Frameworks`, `/usr/share/photocraft-companion`, standard Linux system paths (`libonnxruntime.so`, `libonnxruntime.so.1`), and `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH` / `PATH`.
+   - Removed the blind `ort::init()` fallback, returning `Err(CompanionError::AiEngine(...))` with the list of checked candidate paths instead.
+   - Updated `package_release.sh` to fetch compatible `Microsoft.ML.OnnxRuntime` (`1.24.4` for `ort 2.0.0-rc.13`) into portable, `.deb`, and `.app` bundles while stripping any local `*.onnx` weights.
+2. **Single-Instance IPC & Linux Desktop (`crates/companion_app/src/{single_instance,linux_desktop,main}.rs`)**:
+   - Added local TCP IPC (`SHOW\n` / `MANAGER\n` -> `OK\n` on `127.0.0.1:<port>` via `companion.instance.port`) before GTK/tray/plugin initialization, plus clean `--daemon` -> GUI wakeup transitions.
+   - Added `ensure_user_desktop_entry()` for portable Linux `.desktop`/`.svg` registration and `pump_gtk_events()`.
+3. **Wayland & Tray Integration (`crates/overlay_ui/`)**:
+   - Added `OverlayLaunchExtras` and `launch_companion_overlay_with_extras` (`main_thread_tick`, `restore_toolbar_flag`, `open_manager_flag`), `Minimized(true)` before `Visible(false)` on Linux, and `.with_app_id("photocraft-companion")` across all 7 `ViewportBuilder` sites.
+
+### Outcome
+All changes were verified on Fedora Linux (with Rust 1.100.1 and GTK/Wayland/AppIndicator `-devel` packages installed): `cargo fmt --all -- --check`, full `cargo test --workspace -j 1`, all architecture/UI linters, `plugin_validator` (16/16 plugins), and `bash -n scripts/package_release.sh` all passed cleanly.

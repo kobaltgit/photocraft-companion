@@ -4935,3 +4935,31 @@ PR #14 обновлен до финального стабильного рел�
 
 ### Итог и аудит
 Принципиальным требованием к этой ветке была построчная проверка каждого изменения после субагентов без слепого доверия к отчётам. Такой аудит реально окупился: удалось вовремя вычистить дубликат функции в `dispatcher.rs` и разложить `cv_ops` с `script_runtime` по компактным подмодулям. Форматирование проверено, все модульные, интеграционные и архитектурные тесты, включая проверку размеров файлов, пройдены под Resource Guard (`-j 1`) с `-D warnings`, а валидатор подтвердил целостность всех плагинов.
+
+---
+
+## [2026-12-04 01:15] Глава 142: Безопасный загрузчик ONNX Runtime для Linux/macOS, Single-Instance IPC и нативный Wayland (SPEC-009 / BUG-133)
+
+*Время: 4 декабря 2026, 01:15 (~40 минут)*
+
+Переход к реальной обкатке **PhotoCraft Companion** на Fedora KDE (нативный Wayland) и анализ macOS-сборок сразу вскрыли четыре платформенных узла, которые на Windows оставались незаметными. Без их системного решения приложение падало при запуске ИИ-плагинов без локальной библиотеки ONNX Runtime, плодило дубликаты процесса, теряло иконку трея на Linux и оставляло окно-призрак на Wayland.
+
+### Первопричины
+1. **Слепой `ort::init()` в `ai_engine/src/loader.rs`:** Когда на диске не находился `libonnxruntime.so` / `libonnxruntime.dylib`, загрузчик проваливался в `ort::init()`, что приводило к жёсткому `SIGABRT` внутри `ort::setup_api()` вместо понятного сообщения об ошибке. Кроме того, `scripts/package_release.sh` вообще не скачивал и не упаковывал библиотеку ONNX Runtime для Linux и macOS.
+2. **Отсутствие Single-Instance и пробуждения из `--daemon`:** Повторный запуск бинарника создавал второй процесс, а `--daemon`-цикл спал по `500 ms` и реагировал только на `tray_exit`, игнорируя `tray_toolbar`, `tray_manager` и левый клик.
+3. **Заблокированная очередь GTK на Linux:** Без регулярной прокачки `gtk::main_iteration_do(false)` на главном потоке `libappindicator3` / `tray-icon` не регистрировал иконку трея ни в `--daemon`, ни внутри `eframe`.
+4. **Недостающая метаинформация Wayland:** Без `.with_app_id("photocraft-companion")`, `StartupWMClass=photocraft-companion` и пользовательского `.desktop` композитор Wayland не связывал окна с иконкой приложения, а одно `Visible(false)` при сворачивании в трей оставляло призрачное окно.
+
+### Что было реализовано
+1. **Безопасный загрузчик и упаковка (`crates/ai_engine/src/loader.rs`, `tests.rs`, `scripts/package_release.sh`)**:
+   - Выделены чистые функции `onnxruntime_search_candidates()` и `find_onnxruntime_in_candidates()` с поддержкой `ORT_DYLIB_PATH`, `exe_dir`, `Contents/Frameworks`, `/usr/share/photocraft-companion`, системных путей Linux (`libonnxruntime.so`, `libonnxruntime.so.1`) и `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH` / `PATH`.
+   - При отсутствии библиотеки возвращается структурированная ошибка `CompanionError::AiEngine` со списком проверенных путей без вызова `ort::init()`.
+   - Скрипт `package_release.sh` дополнен скачиванием совместимого `Microsoft.ML.OnnxRuntime` (`1.24.4` для `ort 2.0.0-rc.13`) в portable, `.deb` и `.app` с принудительным исключением локальных `*.onnx`.
+2. **Single-Instance IPC и Linux Desktop (`crates/companion_app/src/{single_instance,linux_desktop,main}.rs`)**:
+   - Реализован локальный IPC поверх `127.0.0.1:<port>` (`SHOW\n` / `MANAGER\n` -> `OK\n`) с ранним перехватом до инициализации GTK, трея и реестра, а также плавным выходом из `--daemon` в полноценный GUI.
+   - Добавлены `ensure_user_desktop_entry()` (запись `.desktop` и `.svg` для portable-сборок) и `pump_gtk_events()`.
+3. **Поддержка Wayland и трей-хуки (`crates/overlay_ui/`)**:
+   - Внедрены `OverlayLaunchExtras` и `launch_companion_overlay_with_extras` (с передачей `main_thread_tick`, `restore_toolbar_flag`, `open_manager_flag`), `Minimized(true)` перед `Visible(false)` на Linux и `.with_app_id("photocraft-companion")` на всех 7 точках создания `ViewportBuilder`.
+
+### Итог
+Все изменения проверены в реальном окружении Fedora (установлен Rust 1.100.1 и системные `-devel` пакеты GTK/Wayland/AppIndicator): `cargo fmt --all -- --check`, полный прогон `cargo test --workspace -j 1`, все архитектурные и UI-линтеры, `plugin_validator` (16/16 плагинов) и `bash -n scripts/package_release.sh` завершились без единой ошибки.

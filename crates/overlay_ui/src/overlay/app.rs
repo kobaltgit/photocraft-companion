@@ -1,4 +1,4 @@
-﻿use super::*;
+use super::*;
 use crate::icons::{get_egui_icon_data, get_system_window_icon_size};
 use eframe::egui;
 
@@ -28,6 +28,9 @@ impl CompanionOverlayApp {
 
 impl eframe::App for CompanionOverlayApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(ref mut tick) = self.main_thread_tick {
+            tick();
+        }
         self.process_tray_flags(ctx);
         if self.tray_restore_cooldown_frames > 0 {
             self.tray_restore_cooldown_frames -= 1;
@@ -54,18 +57,21 @@ impl eframe::App for CompanionOverlayApp {
                     "tray_toolbar" => {
                         restore_flag.store(true, Ordering::Relaxed);
                         ctx_tray.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx_tray.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                         ctx_tray.send_viewport_cmd(egui::ViewportCommand::Focus);
                         ctx_tray.request_repaint();
                     }
                     "tray_manager" => {
                         manager_flag.store(true, Ordering::Relaxed);
                         ctx_tray.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx_tray.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                         ctx_tray.send_viewport_cmd(egui::ViewportCommand::Focus);
                         ctx_tray.request_repaint();
                     }
                     "tray_reset_layout" => {
                         reset_flag.store(true, Ordering::Relaxed);
                         ctx_tray.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx_tray.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                         ctx_tray.send_viewport_cmd(egui::ViewportCommand::Focus);
                         ctx_tray.request_repaint();
                     }
@@ -85,6 +91,7 @@ impl eframe::App for CompanionOverlayApp {
                     {
                         restore_flag_icon.store(true, Ordering::Relaxed);
                         ctx_icon.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx_icon.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                         ctx_icon.send_viewport_cmd(egui::ViewportCommand::Focus);
                         ctx_icon.request_repaint();
                     }
@@ -165,31 +172,64 @@ impl eframe::App for CompanionOverlayApp {
         }
 
         // Dynamic language sync across toolstrip, offline_modal, and dynamic engine (TTL 2000ms cache)
-        if self.manager.current_language == core_contracts::Language::Auto {
-            let now = std::time::Instant::now();
-            let should_resolve = self
-                .last_lang_resolve_time
-                .map(|t| now.duration_since(t).as_millis() >= 2000)
-                .unwrap_or(true);
+        let (
+            eff_lang,
+            mgr_resolved_auto,
+            mgr_cur_lang,
+            mgr_cur_theme,
+            current_enabled,
+            mgr_manifests,
+        ) = if let Ok(mut mgr) = self.manager.lock() {
+            if mgr.current_language == core_contracts::Language::Auto {
+                let now = std::time::Instant::now();
+                let should_resolve = self
+                    .last_lang_resolve_time
+                    .map(|t| now.duration_since(t).as_millis() >= 2000)
+                    .unwrap_or(true);
 
-            if should_resolve {
-                self.last_lang_resolve_time = Some(now);
-                let prefs_for_resolve = if !self.manager.photocraft_path.trim().is_empty() {
-                    let p = std::path::Path::new(self.manager.photocraft_path.trim());
-                    let p_exe = p
-                        .parent()
-                        .map(|dir| dir.join("PhotoCraftData").join("preferences.json"));
-                    p_exe.unwrap_or_else(|| self.manager.prefs_path.clone())
-                } else {
-                    self.manager.prefs_path.clone()
-                };
-                let detected = core_contracts::Language::Auto.resolve(Some(&prefs_for_resolve));
-                if detected != self.manager.resolved_auto_language {
-                    self.manager.resolved_auto_language = detected;
+                if should_resolve {
+                    self.last_lang_resolve_time = Some(now);
+                    let prefs_for_resolve = if !mgr.photocraft_path.trim().is_empty() {
+                        let p = std::path::Path::new(mgr.photocraft_path.trim());
+                        let p_exe = p
+                            .parent()
+                            .map(|dir| dir.join("PhotoCraftData").join("preferences.json"));
+                        p_exe.unwrap_or_else(|| mgr.prefs_path.clone())
+                    } else {
+                        mgr.prefs_path.clone()
+                    };
+                    let detected = core_contracts::Language::Auto.resolve(Some(&prefs_for_resolve));
+                    if detected != mgr.resolved_auto_language {
+                        mgr.resolved_auto_language = detected;
+                    }
                 }
             }
-        }
-        let eff_lang = self.manager.effective_language();
+            let eff = mgr.effective_language();
+            let enabled: Vec<String> = mgr
+                .manifests
+                .iter()
+                .filter(|m| m.enabled)
+                .map(|m| m.id.clone())
+                .collect();
+            (
+                eff,
+                mgr.resolved_auto_language,
+                mgr.current_language,
+                mgr.current_theme,
+                enabled,
+                mgr.manifests.clone(),
+            )
+        } else {
+            (
+                self.toolstrip.language,
+                self.offline_modal.resolved_auto_language,
+                self.offline_modal.current_language,
+                self.toolstrip.current_theme,
+                Vec::new(),
+                Vec::new(),
+            )
+        };
+
         if self.toolstrip.language != eff_lang {
             self.toolstrip.language = eff_lang;
             if let Ok(mut guard) = self.tray_icon_handle.lock() {
@@ -199,29 +239,22 @@ impl eframe::App for CompanionOverlayApp {
                 }
             }
         }
-        if self.offline_modal.resolved_auto_language != self.manager.resolved_auto_language {
-            self.offline_modal.resolved_auto_language = self.manager.resolved_auto_language;
+        if self.offline_modal.resolved_auto_language != mgr_resolved_auto {
+            self.offline_modal.resolved_auto_language = mgr_resolved_auto;
         }
-        if self.offline_modal.current_language != self.manager.current_language {
-            self.offline_modal.current_language = self.manager.current_language;
+        if self.offline_modal.current_language != mgr_cur_lang {
+            self.offline_modal.current_language = mgr_cur_lang;
         }
 
         // Reactive sync: When plugins are toggled in Manager, immediately update toolstrip buttons & resize
-        let current_enabled: Vec<String> = self
-            .manager
-            .manifests
-            .iter()
-            .filter(|m| m.enabled)
-            .map(|m| m.id.clone())
-            .collect();
         let toolstrip_actions: Vec<String> = self
             .toolstrip
             .buttons
             .iter()
             .map(|b| b.action.clone())
             .collect();
-        if current_enabled != toolstrip_actions {
-            self.toolstrip.buttons = OverlayBar::from_manifests(&self.manager.manifests);
+        if !mgr_manifests.is_empty() && current_enabled != toolstrip_actions {
+            self.toolstrip.buttons = OverlayBar::from_manifests(&mgr_manifests);
             if connected && !self.is_hidden_to_tray {
                 let size = self.toolstrip.calculate_size();
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
@@ -232,8 +265,8 @@ impl eframe::App for CompanionOverlayApp {
         self.process_pending_action();
 
         // Sync theme when user changes it in manager
-        if self.manager.current_theme != self.toolstrip.current_theme {
-            self.toolstrip.current_theme = self.manager.current_theme;
+        if mgr_cur_theme != self.toolstrip.current_theme {
+            self.toolstrip.current_theme = mgr_cur_theme;
         }
 
         // Track theme change for dynamic widget palette and color styling
@@ -249,9 +282,8 @@ impl eframe::App for CompanionOverlayApp {
             if self.tray_restore_cooldown_frames == 0 {
                 let mut open_mgr = false;
                 if let Ok(mut engine) = self.dynamic_engine.lock() {
-                    let effective_lang = self.manager.effective_language();
-                    if engine.current_language() != effective_lang {
-                        engine.set_language(effective_lang);
+                    if engine.current_language() != eff_lang {
+                        engine.set_language(eff_lang);
                     }
                     engine.render(&ctx, &palette);
                     self.toolstrip.dynamic_badges = engine.get_active_badges();
@@ -342,7 +374,8 @@ impl eframe::App for CompanionOverlayApp {
                     let tt_width = (galley_size.x + 20.0).clamp(40.0, 520.0);
                     let tt_height = (galley_size.y + 10.0).max(24.0);
 
-                    let vp = egui::ViewportBuilder::default()
+                    let mut vp = egui::ViewportBuilder::default()
+                        .with_app_id("photocraft-companion")
                         .with_decorations(false)
                         .with_transparent(true)
                         .with_always_on_top()
@@ -350,6 +383,9 @@ impl eframe::App for CompanionOverlayApp {
                         .with_taskbar(false)
                         .with_position(tt_pos)
                         .with_inner_size(egui::vec2(tt_width, tt_height));
+                    if let Some(icon) = get_egui_icon_data(get_system_window_icon_size()) {
+                        vp = vp.with_icon(icon);
+                    }
 
                     ui.ctx().show_viewport_immediate(
                         egui::ViewportId::from_hash_of("toolstrip_hover_tooltip_popup"),
@@ -391,7 +427,10 @@ impl eframe::App for CompanionOverlayApp {
                                     format!(
                                         "{}: {} ({:.1}s)",
                                         action_name,
-                                        self.manager.t("Processing...", "Обработка..."),
+                                        self.manager
+                                            .lock()
+                                            .map(|m| m.t("Processing...", "Обработка..."))
+                                            .unwrap_or("Processing..."),
                                         elapsed
                                     ),
                                     palette.accent_blue,
@@ -413,7 +452,10 @@ impl eframe::App for CompanionOverlayApp {
                                         format!(
                                             "{}: {} ({:.1}s)",
                                             action_name,
-                                            self.manager.t("Done", "Готово"),
+                                            self.manager
+                                                .lock()
+                                                .map(|m| m.t("Done", "Готово"))
+                                                .unwrap_or("Done"),
                                             duration_secs
                                         ),
                                         egui::Color32::from_rgb(0x28, 0xa7, 0x45),
@@ -479,7 +521,8 @@ impl eframe::App for CompanionOverlayApp {
                         let hud_width = (hud_galley.size().x + 32.0).clamp(80.0, 360.0);
                         let hud_height = 26.0;
 
-                        let vp = egui::ViewportBuilder::default()
+                        let mut vp = egui::ViewportBuilder::default()
+                            .with_app_id("photocraft-companion")
                             .with_decorations(false)
                             .with_transparent(true)
                             .with_always_on_top()
@@ -487,6 +530,9 @@ impl eframe::App for CompanionOverlayApp {
                             .with_taskbar(false)
                             .with_position(hud_pos)
                             .with_inner_size(egui::vec2(hud_width, hud_height));
+                        if let Some(icon) = get_egui_icon_data(get_system_window_icon_size()) {
+                            vp = vp.with_icon(icon);
+                        }
 
                         ui.ctx().show_viewport_immediate(
                             egui::ViewportId::from_hash_of("toolstrip_execution_hud_toast"),
@@ -581,8 +627,22 @@ impl eframe::App for CompanionOverlayApp {
             }
         }
 
-        // Render Plugin Manager in a separate window viewport
-        // Secondary viewports are rendered only when tray restore cooldown has settled (BUG-109)
+        if let Ok(mut sync) = self.manager_sync.lock() {
+            if sync.close_requested {
+                sync.close_requested = false;
+                self.show_manager = false;
+                self.save_layout_state();
+            }
+            if sync.layout_dirty {
+                sync.layout_dirty = false;
+                self.last_saved_manager_pos = sync.last_saved_pos;
+                self.last_saved_manager_size = sync.last_saved_size;
+                self.save_layout_state();
+            }
+        }
+
+        // Render Plugin Manager in a separate deferred viewport so minimizing it on Wayland
+        // stops OS RedrawRequested callbacks without blocking the root toolbar's swap_buffers.
         if self.show_manager && self.tray_restore_cooldown_frames == 0 {
             let default_size = [740.0, 480.0];
             let manager_size = self.last_saved_manager_size.unwrap_or(default_size);
@@ -604,6 +664,7 @@ impl eframe::App for CompanionOverlayApp {
             };
 
             let mut vp = egui::ViewportBuilder::default()
+                .with_app_id("photocraft-companion")
                 .with_title("PhotoCraft - Plugins Manager")
                 .with_inner_size(manager_size)
                 .with_min_inner_size([600.0, 380.0])
@@ -611,6 +672,7 @@ impl eframe::App for CompanionOverlayApp {
                 .with_taskbar(true);
 
             if self.manager_just_opened {
+                self.manager_just_opened = false;
                 vp = vp.with_position(egui::pos2(manager_pos[0], manager_pos[1]));
             }
 
@@ -618,81 +680,92 @@ impl eframe::App for CompanionOverlayApp {
                 vp = vp.with_icon(icon);
             }
 
-            ctx.show_viewport_immediate(
+            let manager_arc = self.manager.clone();
+            let sync_arc = self.manager_sync.clone();
+            let on_launch_cb = self.on_launch_requested.clone();
+            let root_ctx = ctx.clone();
+
+            ctx.show_viewport_deferred(
                 egui::ViewportId::from_hash_of("plugin_manager_window"),
                 vp,
-                |ctx, _class| {
-                    if !self.manager_icons_calibrated
-                        && crate::win32_window::apply_crisp_window_icons_by_title(
-                            "PhotoCraft - Plugins Manager",
-                        )
-                    {
-                        self.manager_icons_calibrated = true;
-                    }
-
-                    if self.manager_just_opened {
-                        self.manager_just_opened = false;
-                    }
-
-                    if ctx.input(|i| i.viewport().close_requested()) {
-                        self.show_manager = false;
-                        self.save_layout_state();
-                    }
-
-                    // Dynamically capture position & client inner size when user finishes interaction
+                move |ctx, _class| {
+                    let close_req = ctx.input(|i| i.viewport().close_requested());
                     let pointer_down = ctx.input(|i| i.pointer.any_down());
-                    if !pointer_down {
-                        let outer_pos =
-                            ctx.input(|i| i.viewport().outer_rect.map(|r| [r.min.x, r.min.y]));
-                        let inner_sz =
-                            ctx.input(|i| i.viewport().inner_rect.map(|r| [r.width(), r.height()]));
 
-                        if let (Some(pos), Some(size)) = (outer_pos, inner_sz) {
-                            if pos[0].is_finite()
-                                && pos[1].is_finite()
-                                && size[0] >= 400.0
-                                && size[1] >= 300.0
-                                && (pos[0].abs() > 0.001 || pos[1].abs() > 0.001)
-                            {
-                                let pos_changed = match self.last_saved_manager_pos {
-                                    Some(last) => {
-                                        (last[0] - pos[0]).abs() > 1.0
-                                            || (last[1] - pos[1]).abs() > 1.0
+                    if let Ok(mut sync) = sync_arc.lock() {
+                        if !sync.icons_calibrated
+                            && crate::win32_window::apply_crisp_window_icons_by_title(
+                                "PhotoCraft - Plugins Manager",
+                            )
+                        {
+                            sync.icons_calibrated = true;
+                        }
+                        if sync.just_opened {
+                            sync.just_opened = false;
+                        }
+                        if close_req {
+                            sync.close_requested = true;
+                            root_ctx.request_repaint();
+                        }
+                        if !pointer_down {
+                            let outer_pos =
+                                ctx.input(|i| i.viewport().outer_rect.map(|r| [r.min.x, r.min.y]));
+                            let inner_sz = ctx.input(|i| {
+                                i.viewport().inner_rect.map(|r| [r.width(), r.height()])
+                            });
+                            if let (Some(pos), Some(size)) = (outer_pos, inner_sz) {
+                                if pos[0].is_finite()
+                                    && pos[1].is_finite()
+                                    && size[0] >= 400.0
+                                    && size[1] >= 300.0
+                                    && (pos[0].abs() > 0.001 || pos[1].abs() > 0.001)
+                                {
+                                    let pos_changed = match sync.last_saved_pos {
+                                        Some(last) => {
+                                            (last[0] - pos[0]).abs() > 1.0
+                                                || (last[1] - pos[1]).abs() > 1.0
+                                        }
+                                        None => true,
+                                    };
+                                    let size_changed = match sync.last_saved_size {
+                                        Some(last) => {
+                                            (last[0] - size[0]).abs() > 1.0
+                                                || (last[1] - size[1]).abs() > 1.0
+                                        }
+                                        None => true,
+                                    };
+                                    if pos_changed || size_changed {
+                                        sync.last_saved_pos = Some(pos);
+                                        sync.last_saved_size = Some(size);
+                                        sync.layout_dirty = true;
+                                        root_ctx.request_repaint();
                                     }
-                                    None => true,
-                                };
-                                let size_changed = match self.last_saved_manager_size {
-                                    Some(last) => {
-                                        (last[0] - size[0]).abs() > 1.0
-                                            || (last[1] - size[1]).abs() > 1.0
-                                    }
-                                    None => true,
-                                };
-
-                                if pos_changed || size_changed {
-                                    self.last_saved_manager_pos = Some(pos);
-                                    self.last_saved_manager_size = Some(size);
-                                    self.save_layout_state();
                                 }
                             }
                         }
                     }
 
+                    let mut is_open = true;
                     egui::CentralPanel::default()
                         .frame(egui::Frame::new().fill(palette.bg_fill).inner_margin(0))
                         .show(ctx, |ui| {
-                            self.manager.render_settings_window(
-                                ui,
-                                &palette,
-                                &mut self.show_manager,
-                            );
-                            if self.manager.launch_requested {
-                                self.manager.launch_requested = false;
-                                if let Some(ref cb) = self.on_launch_requested {
-                                    cb();
+                            if let Ok(mut mgr) = manager_arc.lock() {
+                                mgr.render_settings_window(ui, &palette, &mut is_open);
+                                if mgr.launch_requested {
+                                    mgr.launch_requested = false;
+                                    if let Some(ref cb) = on_launch_cb {
+                                        cb();
+                                    }
                                 }
                             }
                         });
+
+                    if !is_open {
+                        if let Ok(mut sync) = sync_arc.lock() {
+                            sync.close_requested = true;
+                        }
+                        root_ctx.request_repaint();
+                    }
                 },
             );
         }

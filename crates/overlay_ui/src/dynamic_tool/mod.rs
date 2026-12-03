@@ -271,6 +271,7 @@ impl DynamicToolEngine {
 
             #[allow(unused_mut)]
             let mut vp = egui::ViewportBuilder::default()
+                .with_app_id("photocraft-companion")
                 .with_title(&win_title)
                 .with_inner_size([target_w, target_h])
                 .with_min_inner_size([min_w, min_h])

@@ -505,3 +505,58 @@ fn test_tiling_zero_dims_align_tile_size_and_blend_strength() {
     let half = crate::cv_ops::blend_rgb_preserving_alpha(&orig, &proc_img, 0.5);
     assert_eq!(half.get_pixel(0, 0), &Rgba([100, 150, 100, 123]));
 }
+
+#[test]
+fn test_find_onnxruntime_in_candidates_priority_and_validation() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "ort_candidates_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    // Empty or non-existent candidates -> None
+    assert_eq!(crate::loader::find_onnxruntime_in_candidates(&[]), None);
+    let missing = temp_dir.join("missing").join("libonnxruntime.so");
+    assert_eq!(
+        crate::loader::find_onnxruntime_in_candidates(std::slice::from_ref(&missing)),
+        None
+    );
+
+    // Directory matching candidate path must be ignored
+    let dir_as_lib = temp_dir.join("dir_lib");
+    std::fs::create_dir_all(&dir_as_lib).unwrap();
+    assert_eq!(
+        crate::loader::find_onnxruntime_in_candidates(std::slice::from_ref(&dir_as_lib)),
+        None
+    );
+
+    // Priority: libonnxruntime.so before libonnxruntime.so.1; ignores directory before them
+    let so_path = temp_dir.join("libonnxruntime.so");
+    let so_1_path = temp_dir.join("libonnxruntime.so.1");
+    std::fs::write(&so_1_path, b"fake so.1").unwrap();
+    assert_eq!(
+        crate::loader::find_onnxruntime_in_candidates(&[
+            dir_as_lib.clone(),
+            missing.clone(),
+            so_path.clone(),
+            so_1_path.clone(),
+        ]),
+        Some(so_1_path.clone())
+    );
+
+    std::fs::write(&so_path, b"fake so").unwrap();
+    assert_eq!(
+        crate::loader::find_onnxruntime_in_candidates(&[
+            dir_as_lib,
+            missing,
+            so_path.clone(),
+            so_1_path,
+        ]),
+        Some(so_path)
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
