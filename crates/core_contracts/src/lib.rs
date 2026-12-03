@@ -93,10 +93,10 @@ pub use host_i18n::{is_translatable_param, normalize_term, to_canonical, to_host
 
 pub mod plugin;
 pub use plugin::{
-    ActionRequest, AiOutputType, AiPipelineConfig, AiTask, AlgorithmConfig, BannerStyle,
-    BridgeOperations, DynamicBadgeState, ExecutionProviderPreference, ExecutionState,
-    InteractiveUiConfig, ModelRequirement, ModifierItemConfig, NormalizationMode, Plugin,
-    PluginCommandStep, PluginContext, PluginInputSource, PluginIpcAction, PluginLocaleInfo,
+    is_safe_model_filename, ActionRequest, AiOutputType, AiPipelineConfig, AiTask, AlgorithmConfig,
+    BannerStyle, BridgeOperations, DynamicBadgeState, ExecutionProviderPreference, ExecutionState,
+    InteractiveUiConfig, ModelAuxFile, ModelRequirement, ModifierItemConfig, NormalizationMode,
+    Plugin, PluginCommandStep, PluginContext, PluginInputSource, PluginIpcAction, PluginLocaleInfo,
     PluginManifest, PluginOutputMode, PluginResult, PluginType, RuntimeToolRequirement,
     SharedExecutionStatus, SubAction, WidgetNode, IPC_SUB_ACTIVE_LAYER_IMAGE,
     IPC_SUB_DOCUMENT_REVISION, IPC_SUB_SELECTION_STATE, IPC_SUB_SESSION_COLORS,
@@ -111,7 +111,9 @@ pub use package::{
 };
 
 pub mod registry;
-pub use registry::{AiPluginFactory, AlgorithmPluginFactory, NoCodePlugin, PluginRegistry};
+pub use registry::{
+    AiPluginFactory, AlgorithmPluginFactory, NoCodePlugin, PluginRegistry, ScriptPluginFactory,
+};
 
 pub mod version;
 pub use version::is_version_newer;

@@ -1,3 +1,4 @@
+pub mod cv_ops;
 pub mod engine;
 pub mod inpainting;
 pub mod loader;

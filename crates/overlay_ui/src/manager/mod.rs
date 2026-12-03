@@ -1,5 +1,7 @@
 mod app;
+mod cache;
 mod modals;
+pub mod model_download;
 mod tabs;
 mod types;
 
@@ -7,9 +9,9 @@ mod types;
 mod tests;
 
 pub(crate) use app::detect_default_token;
-pub use app::{
+pub use cache::{
     clear_runtime_tool_cache, invalidate_models_installed_cache, is_plugin_models_installed_cached,
-    is_runtime_tool_installed,
+    is_plugin_required_models_installed_cached, is_runtime_tool_installed,
 };
 pub use types::*;
 

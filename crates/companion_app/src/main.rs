@@ -25,6 +25,7 @@ mod cloud_engine;
 mod discovery;
 mod dispatcher;
 mod raster;
+mod script_runtime;
 mod session_sync;
 mod win32_theme;
 mod workflow_engine;
@@ -87,9 +88,18 @@ fn main() -> anyhow::Result<()> {
     let algo_factory: core_contracts::AlgorithmPluginFactory =
         Arc::new(move |manifest| Ok(Arc::new(GenericAlgorithmPlugin::new(manifest.clone()))));
 
+    let ai_for_script = ai.clone();
+    let script_factory: core_contracts::ScriptPluginFactory = Arc::new(move |manifest| {
+        Ok(Arc::new(script_runtime::GenericScriptPlugin::new(
+            manifest.clone(),
+            ai_for_script.clone(),
+        )))
+    });
+
     let mut registry = PluginRegistry::new(&plugins_dir)
         .with_ai_factory(ai_factory)
-        .with_algorithm_factory(algo_factory);
+        .with_algorithm_factory(algo_factory)
+        .with_script_factory(script_factory);
 
     // Scan for all plugins (No-Code, Native AI, Native Algorithm, Script, CLI) automatically from `plugins/`
     let _loaded = registry.scan_and_load()?;
@@ -256,6 +266,7 @@ fn main() -> anyhow::Result<()> {
                     plugin_dir: p_dir,
                     client: client_test.clone(),
                     sub_action_id: None,
+                    params: None,
                 };
                 let t0 = Instant::now();
                 match reg_test.execute(&manifest.id, &ctx).await {
@@ -292,7 +303,7 @@ fn main() -> anyhow::Result<()> {
         &rt,
         action_rx,
         client_exec,
-        registry_exec,
+        registry_exec.clone(),
         data_dir_exec,
         plugins_dir_exec,
         config_path_exec,
@@ -327,9 +338,14 @@ fn main() -> anyhow::Result<()> {
         &rt_handle,
         ipc_action_rx,
         client_ipc,
+        registry_exec,
         dynamic_engine_ipc,
         egui_ctx_holder_ipc,
+        exec_status.clone(),
+        data_dir.clone(),
+        plugins_dir.clone(),
         config_path_ipc,
+        prefs_path.clone(),
     );
 
     if is_daemon_only {

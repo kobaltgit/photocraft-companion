@@ -1,4 +1,5 @@
 pub mod action;
+pub mod context;
 pub mod manifest;
 pub mod pipeline;
 pub mod widget;
@@ -7,10 +8,12 @@ pub mod widget;
 mod tests;
 
 pub use action::{ActionRequest, AlgorithmConfig, PluginCommandStep, PluginIpcAction, SubAction};
+pub use context::{
+    BridgeOperations, ExecutionState, Plugin, PluginContext, PluginResult, SharedExecutionStatus,
+};
 pub use manifest::{
-    BridgeOperations, ExecutionState, ModelRequirement, Plugin, PluginContext, PluginInputSource,
-    PluginLocaleInfo, PluginManifest, PluginOutputMode, PluginResult, PluginType,
-    RuntimeToolRequirement, SharedExecutionStatus,
+    is_safe_model_filename, ModelAuxFile, ModelRequirement, PluginInputSource, PluginLocaleInfo,
+    PluginManifest, PluginOutputMode, PluginType, RuntimeToolRequirement,
 };
 pub use pipeline::{
     AiOutputType, AiPipelineConfig, AiTask, ExecutionProviderPreference, NormalizationMode,

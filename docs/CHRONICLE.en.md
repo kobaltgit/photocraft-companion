@@ -4908,3 +4908,36 @@ A thorough audit of the application lifecycle in protected Windows environments 
   - `raster_engine`: 16 tests.
 * Plugin validator verified all 16 plugins with zero errors (`--skip-network`).
 * Synchronously updated `docs/CHECKLIST.md` (Stage 131), `docs/BUGS_AND_ISSUES.md` (BUG-131), release notes `docs/RELEASE_NOTES_v2.2.6.md`, and bilingual chronicle.
+
+---
+
+## [2026-12-03 13:10] Chapter 141: Universal AI/CV Pipelines, External `.onnx.data` Weights, and `PluginType::Script` Runtime (SPEC-008 / BUG-132)
+
+*Time: December 3, 2026, 13:10 (~55 minutes)*
+
+In this session we did not add any new plugin inside `plugins/` — all effort went directly into the runtime foundation (`008-universal-ai-pipelines-and-external-weights`). When plugins start needing external companion weight files next to `.onnx` and multi-stage computer vision pipelines with detection, affine alignment, and feathered blending, it is tempting to patch a few quick `if` branches straight into core. Under our rules, that is a dead end: the core must stay a neutral runtime, while complex workflows belong to declarative contracts and isolated scripts.
+
+### Why It Needed Foundation Work
+Reviewing the design and inspecting the branch `feat/universal-ai-pipelines-and-external-weights` line by line exposed several edge cases that toy tests easily miss:
+1. **Optional-only model manifests (`required_models_installed()`):** Previously, when a plugin declared only optional models (`required: false`), `required_models_installed()` fell back to `all_models_installed()`, falsely blocking execution unless optional weights were present.
+2. **External `.onnx.data` weight files:** Larger models often ship as pairs (`model.onnx` + `model.onnx.data`). Discovery, validation, and the download manager all had to treat the primary model and its `extra_files` as a single atomic unit in the same directory with SHA-256 verification and monotonic combined progress, while `.gitignore` and the packager keep `.data` weights out of Git and `.pcpl` archives.
+3. **File size discipline:** During implementation several files (`cv_ops.rs`, `script_runtime/host_api.rs`, `dispatcher.rs`, `overlay_ui/src/manager/`) grew past the 500-line soft cap, so decomposing them into focused sub-modules kept the architecture clean and compliant with `file_size_lint_test`.
+
+### What Was Implemented
+1. **Core Contracts (`crates/core_contracts`)**:
+   - Extracted `plugin/context.rs` with `params` support on `PluginContext` and added `ScriptPluginFactory` for `PluginType::Script` in `registry.rs`.
+   - Added `ModelAuxFile`, `extra_files`, `is_safe_model_filename`, co-located file validation in `is_model_installed`, and `PhotoCraftData/plugins/<id>/models` lookup.
+   - Added `NormalizationMode::MinusOneToOne`, `pad_multiple`, and `blend_strength` to `pipeline.rs`.
+2. **CV Operations & AI Engine (`crates/ai_engine`)**:
+   - Created modular `src/cv_ops/{mod,tensor,anchors,affine}.rs`: unified channel normalization, `reflect_pad_rgba`, `crop_rgba`, `blend_rgb_preserving_alpha`, multi-stride `decode_anchor_detections` with NMS, 2D affine solvers/warping/blending, and `match_color_stats`.
+   - Added `resolve_model_with_aux`, `run_named_tensors` with DirectML -> CPU fallback, zero-dimension guards in `tiling.rs`, and scale-aware cropping for `pad_multiple`.
+3. **`PluginType::Script` Runtime (`crates/companion_app/src/script_runtime/`)**:
+   - Instead of marshaling raw pixel arrays across Rhai, scripts pass lightweight integer handles backed by `ScriptSessionStore` (`source_img`, `selection_mask`, `ai_run_tensors`, `ai_run_image`, `decode_anchors`, `solve_affine`, `warp_affine`, `match_color`, `blend_affine`, `set_output_img`), keeping heavy math in native Rust.
+   - Added non-blocking `script.execute` IPC dispatching in `dispatcher.rs` and `script_runtime/ipc.rs`, releasing the `PluginRegistry` lock during execution and guaranteeing `set_busy(false)` cleanup on all error paths.
+4. **Overlay UI & Plugin Validator (`crates/overlay_ui`, `crates/plugin_validator`, `.gitignore`)**:
+   - Extracted `manager/model_download.rs` for sequential atomic `[main, ...extra_files]` downloads with `.part` staging, SHA-256 verification, and continuous progress/speed reporting.
+   - Split model installation caching into all-vs-required in `manager/cache.rs`, normalized `#sub_action` action IDs in `overlay/app.rs`, and added `extra_files`, combined `size_mb > 0` checks, and `PluginType::Script` badges/filters in Store UI.
+   - Extended `plugin_validator` to verify `extra_files` safety/URLs/checksums, compile Rhai entrypoints with bounded expression depths, and check weight links in plugin `README.md` files.
+
+### Outcome & Line-by-Line Audit
+A strict rule for this branch was checking every subagent contribution line by line rather than trusting test summaries. That audit paid off immediately by catching a duplicate helper in `dispatcher.rs` and ensuring clean module splits across `cv_ops/` and `script_runtime/`. Formatting, all workspace unit/integration/lint suites under `RUSTFLAGS='-D warnings'` and Resource Guard (`-j 1`), and full plugin catalog validation all pass cleanly.

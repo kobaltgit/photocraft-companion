@@ -232,18 +232,11 @@ impl AiEngine {
             for x in 0..tile_size {
                 let idx = (y * tile_size + x) as usize;
                 let p = rgb.get_pixel(x, y);
-                match norm_mode {
-                    NormalizationMode::Raw255 => {
-                        img_data[idx] = p[0] as f32;
-                        img_data[channel_stride + idx] = p[1] as f32;
-                        img_data[2 * channel_stride + idx] = p[2] as f32;
-                    }
-                    _ => {
-                        img_data[idx] = p[0] as f32 / 255.0;
-                        img_data[channel_stride + idx] = p[1] as f32 / 255.0;
-                        img_data[2 * channel_stride + idx] = p[2] as f32 / 255.0;
-                    }
-                }
+                img_data[idx] = crate::cv_ops::encode_pixel_channel(p[0], 0, norm_mode);
+                img_data[channel_stride + idx] =
+                    crate::cv_ops::encode_pixel_channel(p[1], 1, norm_mode);
+                img_data[2 * channel_stride + idx] =
+                    crate::cv_ops::encode_pixel_channel(p[2], 2, norm_mode);
                 let m = m_img.get_pixel(x, y)[0];
                 mask_data[idx] = if m > 127 { 1.0f32 } else { 0.0f32 };
             }

@@ -46,6 +46,7 @@ pub fn build_registry_index(plugins: &[ValidatedPlugin], repo_url: &str) -> Regi
                     size_mb: mod_req.size_mb,
                     url: mod_req.url.clone(),
                     sha256: mod_req.sha256.clone(),
+                    extra_files: mod_req.extra_files.clone(),
                 })
                 .collect();
 

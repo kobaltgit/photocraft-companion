@@ -2,6 +2,30 @@
 use crate::icons::{get_egui_icon_data, get_system_window_icon_size};
 use eframe::egui;
 
+impl CompanionOverlayApp {
+    pub fn process_pending_action(&mut self) {
+        if let Some(action) = self.toolstrip.pending_action.take() {
+            let base_id = action.split('#').next().unwrap_or(&action);
+            let handled_by_dynamic = if let Ok(mut engine) = self.dynamic_engine.lock() {
+                if engine.has_plugin(base_id) {
+                    engine.toggle_window(base_id);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if !handled_by_dynamic {
+                if let Some(ref tx) = self.action_tx {
+                    let _ = tx.send(action);
+                }
+            }
+        }
+    }
+}
+
 impl eframe::App for CompanionOverlayApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_tray_flags(ctx);
@@ -205,24 +229,7 @@ impl eframe::App for CompanionOverlayApp {
         }
 
         // Process any pending button clicks from toolstrip
-        if let Some(action) = self.toolstrip.pending_action.take() {
-            let handled_by_dynamic = if let Ok(mut engine) = self.dynamic_engine.lock() {
-                if engine.has_plugin(&action) {
-                    engine.toggle_window(&action);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-
-            if !handled_by_dynamic {
-                if let Some(ref tx) = self.action_tx {
-                    let _ = tx.send(action);
-                }
-            }
-        }
+        self.process_pending_action();
 
         // Sync theme when user changes it in manager
         if self.manager.current_theme != self.toolstrip.current_theme {

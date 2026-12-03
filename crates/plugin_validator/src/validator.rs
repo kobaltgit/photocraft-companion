@@ -1,6 +1,6 @@
 use crate::models::ValidatedPlugin;
 use anyhow::{bail, Context, Result};
-use core_contracts::{PluginManifest, PluginType};
+use core_contracts::{is_safe_model_filename, PluginManifest, PluginType};
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -108,6 +108,9 @@ pub fn validate_single_plugin(dir: &Path, skip_network: bool) -> Result<Validate
         }
     }
 
+    let requires_download_url =
+        manifest.plugin_type == PluginType::NativeAi || manifest.plugin_type == PluginType::Script;
+
     // Validate Models: ensure self-containment and strict isolation
     for model in &manifest.models {
         if model.name.trim().is_empty() {
@@ -115,16 +118,9 @@ pub fn validate_single_plugin(dir: &Path, skip_network: bool) -> Result<Validate
         }
 
         // Strict isolation: model.name must be a simple filename, no path traversal or cross-plugin references
-        if model.name.contains('/') || model.name.contains('\\') || model.name.contains("..") {
+        if !is_safe_model_filename(&model.name) {
             bail!(
                 "Model '{}' contains forbidden path separators or parent directory traversal. Models must be strictly isolated to the plugin's own directory.",
-                model.name
-            );
-        }
-
-        if manifest.plugin_type == PluginType::NativeAi && model.url.is_none() {
-            bail!(
-                "Model '{}' in NativeAi plugin is missing a download 'url'. Every plugin must be self-contained and independently downloadable.",
                 model.name
             );
         }
@@ -135,33 +131,45 @@ pub fn validate_single_plugin(dir: &Path, skip_network: bool) -> Result<Validate
             }
         }
 
-        // Validate sha256 checksum format
-        if let Some(ref hash) = model.sha256 {
-            let hash_clean = hash.trim();
-            if hash_clean.len() != 64 || !hash_clean.chars().all(|c| c.is_ascii_hexdigit()) {
+        validate_model_download_metadata(
+            &format!("Model '{}'", model.name),
+            model.url.as_deref(),
+            model.sha256.as_deref(),
+            requires_download_url,
+            skip_network,
+        )?;
+
+        for aux in &model.extra_files {
+            if !is_safe_model_filename(&aux.name) {
                 bail!(
-                    "Model '{}' has invalid sha256 checksum: expected 64 hex characters, got '{}'",
-                    model.name,
-                    hash
+                    "Auxiliary model file '{}' for '{}' contains empty name, forbidden path separators, or parent directory traversal.",
+                    aux.name,
+                    model.name
                 );
             }
+            validate_model_download_metadata(
+                &format!("Auxiliary model file '{}' for '{}'", aux.name, model.name),
+                aux.url.as_deref(),
+                aux.sha256.as_deref(),
+                requires_download_url,
+                skip_network,
+            )?;
         }
+    }
 
-        // Validate URL and check HTTP HEAD connectivity
-        if let Some(ref url) = model.url {
-            if !url.starts_with("http://") && !url.starts_with("https://") {
-                bail!(
-                    "Model '{}' download url must start with http:// or https://: '{}'",
-                    model.name,
-                    url
-                );
-            }
-
-            if !skip_network {
-                check_model_url_head(url).with_context(|| {
-                    format!("Network check failed for model '{}' URL", model.name)
-                })?;
-            }
+    // Validate Script entrypoint & optional interactive_ui.script
+    if manifest.plugin_type == PluginType::Script {
+        let entrypoint = manifest.entrypoint.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Script plugin '{}' must declare a non-empty 'entrypoint' script",
+                manifest.id
+            )
+        })?;
+        validate_rhai_script(dir, entrypoint, "entrypoint")?;
+    }
+    if let Some(ref ui_cfg) = manifest.interactive_ui {
+        if let Some(ref ui_script) = ui_cfg.script {
+            validate_rhai_script(dir, ui_script, "interactive_ui.script")?;
         }
     }
 
@@ -283,9 +291,11 @@ pub fn validate_plugin_readme(dir: &Path, manifest: Option<&PluginManifest>) -> 
         );
     }
 
-    // Rule 3.1 Item 4: If plugin is NativeAi and requires neural models, README must provide model download / repo links
+    // Rule 3.1 Item 4: If plugin is NativeAi or Script with neural models, README must provide model download / repo links
     if let Some(man) = manifest {
-        if man.plugin_type == core_contracts::PluginType::NativeAi && !man.models.is_empty() {
+        if (man.plugin_type == PluginType::NativeAi || man.plugin_type == PluginType::Script)
+            && !man.models.is_empty()
+        {
             let has_weights_en = content.contains("Model Weights")
                 || content.contains("Weights:")
                 || content.contains("Model weights");
@@ -313,7 +323,7 @@ pub fn validate_plugin_readme(dir: &Path, manifest: Option<&PluginManifest>) -> 
                 );
             }
 
-            // Verify that each declared model in manifest is referenced in README (either by name or URL)
+            // Verify that each declared model and auxiliary file in manifest is referenced in README (either by name or URL)
             for model in &man.models {
                 let model_name_referenced = content.contains(&model.name);
                 let model_url_referenced = model
@@ -329,9 +339,108 @@ pub fn validate_plugin_readme(dir: &Path, manifest: Option<&PluginManifest>) -> 
                         model.name
                     );
                 }
+
+                for aux in &model.extra_files {
+                    let aux_name_referenced = content.contains(&aux.name);
+                    let aux_url_referenced = aux
+                        .url
+                        .as_ref()
+                        .map(|u| content.contains(u))
+                        .unwrap_or(false);
+                    if !aux_name_referenced && !aux_url_referenced {
+                        bail!(
+                            "'README.md' in {} does not mention auxiliary model file '{}'. All model weights must be documented with download links.",
+                            dir.display(),
+                            aux.name
+                        );
+                    }
+                }
             }
         }
     }
+
+    Ok(())
+}
+
+fn validate_model_download_metadata(
+    label: &str,
+    url: Option<&str>,
+    sha256: Option<&str>,
+    require_url: bool,
+    skip_network: bool,
+) -> Result<()> {
+    if require_url && url.is_none() {
+        bail!(
+            "{} is missing a download 'url'. Every plugin must be self-contained and independently downloadable.",
+            label
+        );
+    }
+
+    if let Some(hash) = sha256 {
+        let hash_clean = hash.trim();
+        if hash_clean.len() != 64 || !hash_clean.chars().all(|c| c.is_ascii_hexdigit()) {
+            bail!(
+                "{} has invalid sha256 checksum: expected 64 hex characters, got '{}'",
+                label,
+                hash
+            );
+        }
+    }
+
+    if let Some(url) = url {
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            bail!(
+                "{} download url must start with http:// or https://: '{}'",
+                label,
+                url
+            );
+        }
+        if !skip_network {
+            check_model_url_head(url)
+                .with_context(|| format!("Network check failed for {} URL", label))?;
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_rhai_script(dir: &Path, rel_path: &str, field_name: &str) -> Result<()> {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains("..")
+        || Path::new(trimmed).is_absolute()
+    {
+        bail!(
+            "Field '{}' contains invalid or unsafe script path '{}'",
+            field_name,
+            rel_path
+        );
+    }
+
+    let script_path = dir.join(trimmed);
+    if !script_path.is_file() {
+        bail!(
+            "Declared {} '{}' was not found in {}",
+            field_name,
+            trimmed,
+            dir.display()
+        );
+    }
+
+    let src = fs::read_to_string(&script_path)
+        .with_context(|| format!("Failed to read {} '{}'", field_name, script_path.display()))?;
+    let mut engine = rhai::Engine::new();
+    engine.set_max_expr_depths(64, 64);
+    engine.compile(&src).map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to compile Rhai script {} '{}': {}",
+            field_name,
+            trimmed,
+            e
+        )
+    })?;
 
     Ok(())
 }

@@ -649,3 +649,67 @@ fn test_tray_menu_multilingual_localization() {
     let _menu_en = create_tray_menu(core_contracts::Language::En);
     let _menu_de = create_tray_menu(core_contracts::Language::De);
 }
+
+#[test]
+fn test_pending_action_sub_action_routes_to_dynamic_engine_by_base_id() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "sub_action_route_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&temp_dir);
+    let prefs_file = temp_dir.join("preferences.json");
+    std::fs::write(&prefs_file, "{}").unwrap();
+
+    let plugin_with_ui = core_contracts::PluginManifest {
+        id: "script.test.interactive_tool".to_string(),
+        name: "Interactive Script".to_string(),
+        plugin_type: core_contracts::PluginType::Script,
+        interactive_ui: Some(core_contracts::InteractiveUiConfig {
+            window_title: "Interactive Script".to_string(),
+            default_width: Some(320.0),
+            default_height: Some(240.0),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let dynamic_engine = Arc::new(std::sync::Mutex::new(DynamicToolEngine::new(
+        &[plugin_with_ui],
+        None,
+    )));
+    let (action_tx, mut action_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let is_connected = Arc::new(AtomicBool::new(true));
+
+    let mut app = CompanionOverlayApp::new(
+        OverlayBar::default_buttons(),
+        vec![],
+        &prefs_file,
+        is_connected,
+        Some(action_tx),
+        Arc::new(std::sync::Mutex::new(None)),
+        None,
+        None,
+        None,
+        None,
+        dynamic_engine.clone(),
+    );
+
+    // 1. Sub-action targeting interactive plugin opens dynamic window by base ID without IPC fallback
+    app.toolstrip.pending_action = Some("script.test.interactive_tool#preset_a".to_string());
+    app.process_pending_action();
+    assert!(dynamic_engine
+        .lock()
+        .unwrap()
+        .is_window_open("script.test.interactive_tool"));
+    assert!(action_rx.try_recv().is_err());
+
+    // 2. Sub-action targeting non-interactive plugin forwards full action#sub_action string
+    app.toolstrip.pending_action = Some("macro.test.other#variant_b".to_string());
+    app.process_pending_action();
+    assert_eq!(action_rx.try_recv().unwrap(), "macro.test.other#variant_b");
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

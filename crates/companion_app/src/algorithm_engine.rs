@@ -286,6 +286,7 @@ mod tests {
             plugin_dir: std::path::PathBuf::from("plugins/vectorize"),
             client: bridge.clone(),
             sub_action_id: None,
+            params: None,
         };
 
         let manifest = PluginManifest {
