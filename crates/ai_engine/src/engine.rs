@@ -1,8 +1,14 @@
-use core_contracts::{AiPipelineConfig, CompanionError, NormalizationMode, Result};
+use core_contracts::{
+    is_safe_model_filename, AiPipelineConfig, CompanionError, ModelRequirement, NormalizationMode,
+    Result,
+};
 use image::{GrayImage, RgbaImage};
 use ort::session::Session;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+pub type NamedTensorMap = HashMap<String, (Vec<usize>, Vec<f32>)>;
 
 pub(crate) type SessionKey = (PathBuf, std::time::SystemTime, bool);
 
@@ -88,6 +94,105 @@ impl AiEngine {
         }
 
         None
+    }
+
+    /// Resolve a model together with all declared `extra_files` in the same directory.
+    pub fn resolve_model_with_aux(
+        &self,
+        req: &ModelRequirement,
+        plugin_dir: Option<&Path>,
+        plugin_id: Option<&str>,
+    ) -> Option<PathBuf> {
+        if !is_safe_model_filename(&req.name)
+            || req
+                .extra_files
+                .iter()
+                .any(|f| !is_safe_model_filename(&f.name))
+        {
+            return None;
+        }
+
+        let is_valid_file = |path: &Path| {
+            if let Ok(meta) = std::fs::metadata(path) {
+                meta.is_file()
+                    && meta.len() > 0
+                    && !path
+                        .extension()
+                        .map(|ext| ext.eq_ignore_ascii_case("part"))
+                        .unwrap_or(false)
+            } else {
+                false
+            }
+        };
+
+        let check_dir = |dir: &Path| -> Option<PathBuf> {
+            let main_path = dir.join(&req.name);
+            if !is_valid_file(&main_path) {
+                return None;
+            }
+            if req
+                .extra_files
+                .iter()
+                .all(|f| is_valid_file(&dir.join(&f.name)))
+            {
+                Some(main_path)
+            } else {
+                None
+            }
+        };
+
+        if let Some(p_dir) = plugin_dir {
+            if let Some(found) = check_dir(&p_dir.join("models")) {
+                return Some(found);
+            }
+            if let Some(found) = check_dir(p_dir) {
+                return Some(found);
+            }
+        }
+
+        if let Some(pid) = plugin_id {
+            if let Some(found) = check_dir(&self.model_dir.join("plugins").join(pid).join("models"))
+            {
+                return Some(found);
+            }
+            if let Some(found) = check_dir(
+                &core_contracts::user_data_dir()
+                    .join("plugins")
+                    .join(pid)
+                    .join("models"),
+            ) {
+                return Some(found);
+            }
+            if let Some(found) = check_dir(
+                &PathBuf::from("PhotoCraftData")
+                    .join("plugins")
+                    .join(pid)
+                    .join("models"),
+            ) {
+                return Some(found);
+            }
+        }
+
+        if let Some(found) = check_dir(&self.model_dir.join("models")) {
+            return Some(found);
+        }
+        if let Some(found) = check_dir(&self.model_dir) {
+            return Some(found);
+        }
+        if let Some(found) = check_dir(&core_contracts::user_data_dir().join("models")) {
+            return Some(found);
+        }
+        if let Some(found) = check_dir(&PathBuf::from("plugins").join("models")) {
+            return Some(found);
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                if let Some(found) = check_dir(&parent.join("models")) {
+                    return Some(found);
+                }
+            }
+        }
+        check_dir(&PathBuf::from("PhotoCraftData").join("models"))
     }
 
     /// Retrieve an existing session from LRU cache or create and cache a new one
@@ -222,7 +327,7 @@ impl AiEngine {
         let tile_size = config.tile_size.unwrap_or(512);
         let tile_pad = config.tile_pad.unwrap_or(16);
 
-        self.run_tiled_rgb_inference(
+        let processed = self.run_tiled_rgb_inference(
             model_path,
             img,
             1,
@@ -232,7 +337,15 @@ impl AiEngine {
                 .normalize
                 .as_ref()
                 .unwrap_or(&NormalizationMode::ZeroToOne),
-        )
+            config.pad_multiple,
+        )?;
+
+        if let Some(strength) = config.blend_strength {
+            return Ok(crate::cv_ops::blend_rgb_preserving_alpha(
+                img, &processed, strength,
+            ));
+        }
+        Ok(processed)
     }
 
     /// Paradigm 2: Super-Resolution (2x, 4x Upscaling via Real-ESRGAN etc.)
@@ -257,7 +370,77 @@ impl AiEngine {
                 .normalize
                 .as_ref()
                 .unwrap_or(&NormalizationMode::ZeroToOne),
+            config.pad_multiple,
         )
+    }
+
+    /// Runs a single `[1, 3, H, W]` f32 tensor input and returns all named f32 output tensors.
+    pub fn run_named_tensors(
+        &self,
+        model_path: &Path,
+        input_data: Vec<f32>,
+        shape: [usize; 4],
+        force_cpu: bool,
+    ) -> Result<NamedTensorMap> {
+        let is_cpu = force_cpu
+            || self
+                .cpu_fallback_models
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&model_path.to_path_buf());
+
+        let extract_outputs =
+            |outputs: ort::session::SessionOutputs<'_>| -> Result<NamedTensorMap> {
+                let mut map = HashMap::new();
+                for (name, val) in outputs.iter() {
+                    let (s, slice) = val.try_extract_tensor::<f32>().map_err(|e| {
+                        CompanionError::AiEngine(format!(
+                            "Failed to extract f32 tensor '{name}': {e}"
+                        ))
+                    })?;
+                    let dims: Vec<usize> = s.iter().map(|&d| d.max(0) as usize).collect();
+                    map.insert(name.to_string(), (dims, slice.to_vec()));
+                }
+                Ok(map)
+            };
+
+        if !is_cpu {
+            if let Ok(session_arc) = self.get_or_create_session(model_path, false) {
+                let mut session = session_arc.lock().unwrap_or_else(|e| e.into_inner());
+                let tensor =
+                    ort::value::Tensor::from_array((shape, input_data.clone())).map_err(|e| {
+                        CompanionError::AiEngine(format!("Failed to build input tensor: {e}"))
+                    })?;
+                if let Ok(outputs) = session.run(ort::inputs![tensor]) {
+                    if let Ok(map) = extract_outputs(outputs) {
+                        return Ok(map);
+                    }
+                }
+                tracing::warn!(
+                    "Default session run failed in run_named_tensors, invalidating and falling back to CPU: {}",
+                    model_path.display()
+                );
+                drop(session);
+                self.invalidate_session(model_path, false);
+                let mut fallback = self
+                    .cpu_fallback_models
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !fallback.contains(&model_path.to_path_buf()) {
+                    fallback.push(model_path.to_path_buf());
+                }
+            }
+        }
+
+        let cpu_session_arc = self.get_or_create_session(model_path, true)?;
+        let mut cpu_session = cpu_session_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let tensor = ort::value::Tensor::from_array((shape, input_data)).map_err(|e| {
+            CompanionError::AiEngine(format!("Failed to build CPU input tensor: {e}"))
+        })?;
+        let outputs = cpu_session
+            .run(ort::inputs![tensor])
+            .map_err(|e| CompanionError::AiEngine(format!("CPU inference failed: {e}")))?;
+        extract_outputs(outputs)
     }
 
     /// Paradigm 3: Inpainting (LaMa Generative Fill / Object Eraser)

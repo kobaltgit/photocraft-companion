@@ -16,10 +16,11 @@ pub enum AiTask {
 pub enum NormalizationMode {
     #[default]
     ZeroToOne, // pixel / 255.0 ([0.0, 1.0])
-    Centered, // (pixel / 255.0 - 0.5) / 1.0 (RMBG)
+    Centered,      // (pixel / 255.0 - 0.5) / 1.0 (RMBG)
+    MinusOneToOne, // (pixel / 255.0) * 2.0 - 1.0 ([-1.0, 1.0])
     #[serde(alias = "raw_255")]
     Raw255, // raw pixel 0.0..255.0 (LaMa)
-    ImageNet, // (pixel / 255.0 - mean) / std (Depth Anything, ViT)
+    ImageNet,      // (pixel / 255.0 - mean) / std (Depth Anything, ViT)
 }
 
 /// Output interpretation for single-channel or segmentation models
@@ -58,4 +59,8 @@ pub struct AiPipelineConfig {
     pub output_type: Option<AiOutputType>,
     #[serde(default)]
     pub execution_provider: Option<ExecutionProviderPreference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_multiple: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend_strength: Option<f32>,
 }

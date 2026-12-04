@@ -366,3 +366,33 @@ fn test_plugin_manager_app_restores_enabled_plugins_from_config() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_script_interactive_ui_optional_model_not_marked_missing() {
+    invalidate_models_installed_cache(None);
+    let manifest = PluginManifest {
+        id: "script.test.optional_ai_banner".to_string(),
+        name: "Optional AI Script".to_string(),
+        plugin_type: PluginType::Script,
+        models: vec![core_contracts::ModelRequirement {
+            role: Some("upscale".to_string()),
+            name: "missing_optional_model.onnx".to_string(),
+            required: false,
+            size_mb: Some(50),
+            url: Some("https://example.com/opt.onnx".to_string()),
+            sha256: None,
+            extra_files: Vec::new(),
+        }],
+        interactive_ui: Some(core_contracts::InteractiveUiConfig {
+            window_title: "Optional AI".to_string(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    assert!(!is_plugin_models_installed_cached(&manifest));
+    assert!(is_plugin_required_models_installed_cached(&manifest));
+    let models_missing =
+        !manifest.models.is_empty() && !is_plugin_required_models_installed_cached(&manifest);
+    assert!(!models_missing);
+}

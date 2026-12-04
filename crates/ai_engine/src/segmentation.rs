@@ -27,31 +27,11 @@ impl AiEngine {
             for x in 0..s {
                 let idx = y * s + x;
                 let pixel = resized.get_pixel(x as u32, y as u32);
-                match norm_mode {
-                    NormalizationMode::Centered => {
-                        input_data[idx] = (pixel[0] as f32 / 255.0 - 0.5) / 1.0;
-                        input_data[channel_stride + idx] = (pixel[1] as f32 / 255.0 - 0.5) / 1.0;
-                        input_data[2 * channel_stride + idx] =
-                            (pixel[2] as f32 / 255.0 - 0.5) / 1.0;
-                    }
-                    NormalizationMode::ImageNet => {
-                        input_data[idx] = (pixel[0] as f32 / 255.0 - 0.485) / 0.229;
-                        input_data[channel_stride + idx] =
-                            (pixel[1] as f32 / 255.0 - 0.456) / 0.224;
-                        input_data[2 * channel_stride + idx] =
-                            (pixel[2] as f32 / 255.0 - 0.406) / 0.225;
-                    }
-                    NormalizationMode::Raw255 => {
-                        input_data[idx] = pixel[0] as f32;
-                        input_data[channel_stride + idx] = pixel[1] as f32;
-                        input_data[2 * channel_stride + idx] = pixel[2] as f32;
-                    }
-                    NormalizationMode::ZeroToOne => {
-                        input_data[idx] = pixel[0] as f32 / 255.0;
-                        input_data[channel_stride + idx] = pixel[1] as f32 / 255.0;
-                        input_data[2 * channel_stride + idx] = pixel[2] as f32 / 255.0;
-                    }
-                }
+                input_data[idx] = crate::cv_ops::encode_pixel_channel(pixel[0], 0, norm_mode);
+                input_data[channel_stride + idx] =
+                    crate::cv_ops::encode_pixel_channel(pixel[1], 1, norm_mode);
+                input_data[2 * channel_stride + idx] =
+                    crate::cv_ops::encode_pixel_channel(pixel[2], 2, norm_mode);
             }
         }
 

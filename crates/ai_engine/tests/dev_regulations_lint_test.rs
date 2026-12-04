@@ -524,8 +524,16 @@ fn test_git_model_weights_prohibition() {
 
     let gitignore = fs::read_to_string(&gitignore_path).unwrap();
 
-    // Verify all neural model weight extensions are banned in .gitignore
-    for ext in &["*.onnx", "*.safetensors", "*.bin", "*.pt", "*.pth"] {
+    // Verify all neural model weight extensions and external weights are banned in .gitignore
+    for ext in &[
+        "*.onnx",
+        "*.onnx.data",
+        "plugins/**/models/*.data",
+        "*.safetensors",
+        "*.bin",
+        "*.pt",
+        "*.pth",
+    ] {
         assert!(
             gitignore.contains(ext),
             "Violation: .gitignore must contain ignore pattern for heavy weights '{ext}'"
@@ -590,6 +598,24 @@ fn test_plugin_model_isolation_and_self_containment() {
                     url
                 );
             }
+
+            for aux in &model.extra_files {
+                assert!(
+                    core_contracts::is_safe_model_filename(&aux.name),
+                    "Model isolation violation in plugin '{}': extra file '{}' contains unsafe path",
+                    manifest.id,
+                    aux.name
+                );
+                if manifest.plugin_type == core_contracts::PluginType::NativeAi {
+                    let url = aux.url.as_deref().unwrap_or("").trim();
+                    assert!(
+                        url.starts_with("http://") || url.starts_with("https://"),
+                        "Self-containment violation in plugin '{}': extra file '{}' url must be valid HTTP/HTTPS",
+                        manifest.id,
+                        aux.name
+                    );
+                }
+            }
         }
         checked_plugins += 1;
     }
@@ -625,6 +651,7 @@ fn test_plugin_model_isolation_and_self_containment() {
             sha256: None,
             size_mb: Some(24),
             required: true,
+            extra_files: vec![],
         }],
         plugin_dir: Some(plugin_a_dir.clone()),
         ..Default::default()
@@ -642,6 +669,7 @@ fn test_plugin_model_isolation_and_self_containment() {
             sha256: None,
             size_mb: Some(24),
             required: true,
+            extra_files: vec![],
         }],
         plugin_dir: Some(plugin_b_dir.clone()),
         ..Default::default()
@@ -667,6 +695,7 @@ fn test_plugin_model_isolation_and_self_containment() {
         sha256: None,
         size_mb: Some(24),
         required: true,
+        extra_files: vec![],
     };
     assert!(
         !beta_manifest.is_model_installed(&hacked_model),

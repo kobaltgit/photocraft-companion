@@ -7,7 +7,10 @@ mod tray;
 mod tests;
 
 pub use bar::OverlayBar;
-pub use launchers::{launch_companion_overlay, launch_plugin_manager};
+pub use launchers::{
+    launch_companion_overlay, launch_companion_overlay_with_extras, launch_plugin_manager,
+    OverlayLaunchExtras,
+};
 pub use tray::{create_tray_menu, tray_t};
 
 use crate::dynamic_tool::DynamicToolEngine;
@@ -20,12 +23,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 
+#[derive(Default)]
+pub struct ManagerViewportSync {
+    pub close_requested: bool,
+    pub icons_calibrated: bool,
+    pub just_opened: bool,
+    pub last_saved_pos: Option<[f32; 2]>,
+    pub last_saved_size: Option<[f32; 2]>,
+    pub layout_dirty: bool,
+}
+
 pub struct CompanionOverlayApp {
     pub toolstrip: ToolstripApp,
-    pub manager: PluginManagerApp,
+    pub manager: Arc<std::sync::Mutex<PluginManagerApp>>,
+    pub manager_sync: Arc<std::sync::Mutex<ManagerViewportSync>>,
     pub offline_modal: OfflineModalApp,
     pub show_manager: bool,
     pub is_hidden_to_tray: bool,
+    pub hidden_to_tray_at: Option<std::time::Instant>,
     pub tray_restore_cooldown_frames: u8,
     pub is_connected: Arc<AtomicBool>,
     pub connection_state: Arc<std::sync::RwLock<core_contracts::ConnectionState>>,
@@ -50,6 +65,7 @@ pub struct CompanionOverlayApp {
     pub dynamic_engine: Arc<std::sync::Mutex<DynamicToolEngine>>,
     pub is_process_running: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub last_lang_resolve_time: Option<std::time::Instant>,
+    pub main_thread_tick: Option<Box<dyn FnMut()>>,
 }
 
 impl CompanionOverlayApp {
@@ -143,10 +159,17 @@ impl CompanionOverlayApp {
 
         Self {
             toolstrip,
-            manager,
+            manager: Arc::new(std::sync::Mutex::new(manager)),
+            manager_sync: Arc::new(std::sync::Mutex::new(ManagerViewportSync {
+                just_opened: true,
+                last_saved_pos: cfg.manager_window_position,
+                last_saved_size: cfg.manager_window_size,
+                ..Default::default()
+            })),
             offline_modal,
             show_manager: false,
             is_hidden_to_tray: false,
+            hidden_to_tray_at: None,
             tray_restore_cooldown_frames: 0,
             is_connected,
             connection_state: conn_state_arc,
@@ -171,6 +194,7 @@ impl CompanionOverlayApp {
             dynamic_engine,
             is_process_running: None,
             last_lang_resolve_time: None,
+            main_thread_tick: None,
         }
     }
 
@@ -181,7 +205,24 @@ impl CompanionOverlayApp {
 
     pub fn with_process_detector(mut self, cb: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
         self.is_process_running = Some(cb.clone());
-        self.manager.is_process_running = Some(cb);
+        if let Ok(mut mgr) = self.manager.lock() {
+            mgr.is_process_running = Some(cb);
+        }
+        self
+    }
+
+    pub fn with_main_thread_tick(mut self, tick: Box<dyn FnMut()>) -> Self {
+        self.main_thread_tick = Some(tick);
+        self
+    }
+
+    pub fn with_tray_flags(
+        mut self,
+        restore_toolbar_flag: Arc<AtomicBool>,
+        open_manager_flag: Arc<AtomicBool>,
+    ) -> Self {
+        self.restore_toolbar_flag = restore_toolbar_flag;
+        self.open_manager_flag = open_manager_flag;
         self
     }
 
@@ -193,8 +234,11 @@ impl CompanionOverlayApp {
         self.toolstrip.set_dynamic_badge(action_id, badge);
     }
 
-    pub fn with_plugins_dir(mut self, plugins_dir: impl Into<std::path::PathBuf>) -> Self {
-        self.manager = self.manager.with_plugins_dir(plugins_dir);
+    pub fn with_plugins_dir(self, plugins_dir: impl Into<std::path::PathBuf>) -> Self {
+        let dir = plugins_dir.into();
+        if let Ok(mut mgr) = self.manager.lock() {
+            mgr.plugins_dir = dir;
+        }
         self
     }
 
@@ -253,15 +297,20 @@ impl CompanionOverlayApp {
     /// This completely avoids the deadlock of parking windows off-screen.
     pub fn hide_toolbar_to_tray(&mut self, ctx: &egui::Context) {
         self.is_hidden_to_tray = true;
+        self.hidden_to_tray_at = Some(std::time::Instant::now());
         self.save_layout_state();
+        #[cfg(target_os = "linux")]
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
     /// Restores the floating toolbar from the system tray back to its active size, saved position, and visibility.
     pub fn restore_toolbar_from_tray(&mut self, ctx: &egui::Context) {
         self.is_hidden_to_tray = false;
+        self.hidden_to_tray_at = None;
         self.tray_restore_cooldown_frames = 2;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.request_repaint();
 
         let connected = self.is_connected.load(Ordering::Relaxed);
@@ -320,6 +369,11 @@ impl CompanionOverlayApp {
         self.show_manager = true;
         self.manager_just_opened = true;
         self.manager_icons_calibrated = false;
+        if let Ok(mut sync) = self.manager_sync.lock() {
+            sync.close_requested = false;
+            sync.just_opened = true;
+            sync.icons_calibrated = false;
+        }
     }
 
     pub fn process_tray_flags(&mut self, ctx: &egui::Context) {
@@ -337,6 +391,23 @@ impl CompanionOverlayApp {
             self.restore_toolbar_from_tray(ctx);
             self.reset_layout(Some(ctx));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        // On Wayland/desktop environments where the minimized window stays in the taskbar,
+        // clicking the taskbar entry focuses the OS viewport without firing tray flags.
+        // Sync `is_hidden_to_tray` back to visible so we never render an empty shadow frame.
+        if self.is_hidden_to_tray {
+            let grace_elapsed = self
+                .hidden_to_tray_at
+                .map(|t| t.elapsed() >= std::time::Duration::from_millis(350))
+                .unwrap_or(true);
+            if grace_elapsed
+                && ctx.input(|i| {
+                    let vp = i.viewport();
+                    vp.focused == Some(true) && vp.minimized != Some(true)
+                })
+            {
+                self.restore_toolbar_from_tray(ctx);
+            }
         }
     }
 

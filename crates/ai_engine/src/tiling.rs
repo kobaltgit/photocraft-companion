@@ -5,8 +5,22 @@ use ort::{inputs, session::Session, value::Tensor};
 use std::path::Path;
 use tracing::{info, warn};
 
+pub(crate) fn align_tile_size_to_multiple(
+    tile_size: u32,
+    tile_pad: u32,
+    pad_multiple: Option<u32>,
+) -> u32 {
+    if let Some(m) = pad_multiple.filter(|&m| m > 1) {
+        let min_valid = tile_pad.saturating_mul(2).saturating_add(1);
+        tile_size.max(min_valid).div_ceil(m) * m
+    } else {
+        tile_size
+    }
+}
+
 impl AiEngine {
     /// Universal tiled inference for RGB processing (ImageToImage & SuperResolution)
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_tiled_rgb_inference(
         &self,
         model_path: &Path,
@@ -15,11 +29,19 @@ impl AiEngine {
         tile_size: u32,
         tile_pad: u32,
         normalize: &NormalizationMode,
+        pad_multiple: Option<u32>,
     ) -> Result<RgbaImage> {
         let w = img.width();
         let h = img.height();
+        if w == 0 || h == 0 {
+            return Err(CompanionError::AiEngine(
+                "Cannot run tiled RGB inference on image with zero width or height".into(),
+            ));
+        }
+        let scale = scale.max(1);
         let out_w = w * scale;
         let out_h = h * scale;
+        let effective_tile_size = align_tile_size_to_multiple(tile_size, tile_pad, pad_multiple);
 
         let is_cpu = self
             .cpu_fallback_models
@@ -44,17 +66,30 @@ impl AiEngine {
         };
         let mut session = session_arc.lock().unwrap_or_else(|e| e.into_inner());
 
-        // If image fits within a single tile, pad to exact tile_size x tile_size, run, and crop back
-        if w <= tile_size && h <= tile_size {
-            let mut padded = RgbaImage::new(tile_size, tile_size);
-            for py in 0..tile_size {
+        // If image fits within a single tile, pad and run in a single pass
+        if w <= effective_tile_size && h <= effective_tile_size {
+            if let Some(m) = pad_multiple.filter(|&m| m > 1) {
+                let (padded, pad_left, pad_top) = crate::cv_ops::reflect_pad_rgba(img, m)?;
+                let full_out =
+                    self.run_single_rgb_patch_session(&mut session, &padded, scale, normalize)?;
+                return crate::cv_ops::crop_rgba(
+                    &full_out,
+                    pad_left * scale,
+                    pad_top * scale,
+                    out_w,
+                    out_h,
+                );
+            }
+
+            let mut padded = RgbaImage::new(effective_tile_size, effective_tile_size);
+            for py in 0..effective_tile_size {
                 let src_y = if py < h {
                     py
                 } else {
                     let d = py - h + 1;
                     h.saturating_sub(d).min(h - 1)
                 };
-                for px in 0..tile_size {
+                for px in 0..effective_tile_size {
                     let src_x = if px < w {
                         px
                     } else {
@@ -73,35 +108,35 @@ impl AiEngine {
 
         info!(
             "Running tiled inference ({}x{} -> {}x{}, scale={}x, tile={}, pad={})",
-            w, h, out_w, out_h, scale, tile_size, tile_pad
+            w, h, out_w, out_h, scale, effective_tile_size, tile_pad
         );
 
         let mut out_accum = vec![0.0f32; (out_w * out_h * 3) as usize];
         let mut weight_accum = vec![0.0f32; (out_w * out_h) as usize];
 
-        let step = tile_size.saturating_sub(tile_pad * 2).max(1);
+        let step = effective_tile_size.saturating_sub(tile_pad * 2).max(1);
 
         let mut y = 0;
         loop {
-            let tile_y = if y + tile_size > h {
-                h.saturating_sub(tile_size)
+            let tile_y = if y + effective_tile_size > h {
+                h.saturating_sub(effective_tile_size)
             } else {
                 y
             };
 
             let mut x = 0;
             loop {
-                let tile_x = if x + tile_size > w {
-                    w.saturating_sub(tile_size)
+                let tile_x = if x + effective_tile_size > w {
+                    w.saturating_sub(effective_tile_size)
                 } else {
                     x
                 };
 
-                // Extract exact tile_size x tile_size patch (with boundary clamping if needed)
-                let mut patch = RgbaImage::new(tile_size, tile_size);
-                for py in 0..tile_size {
+                // Extract exact effective_tile_size x effective_tile_size patch (with boundary clamping if needed)
+                let mut patch = RgbaImage::new(effective_tile_size, effective_tile_size);
+                for py in 0..effective_tile_size {
                     let sy = (tile_y + py).min(h - 1);
-                    for px in 0..tile_size {
+                    for px in 0..effective_tile_size {
                         let sx = (tile_x + px).min(w - 1);
                         patch.put_pixel(px, py, *img.get_pixel(sx, sy));
                     }
@@ -156,13 +191,13 @@ impl AiEngine {
                     }
                 }
 
-                if tile_x + tile_size >= w {
+                if tile_x + effective_tile_size >= w {
                     break;
                 }
                 x += step;
             }
 
-            if tile_y + tile_size >= h {
+            if tile_y + effective_tile_size >= h {
                 break;
             }
             y += step;
@@ -259,29 +294,11 @@ impl AiEngine {
             for x in 0..w {
                 let idx = y * w + x;
                 let p = img.get_pixel(x as u32, y as u32);
-                match normalize {
-                    NormalizationMode::ZeroToOne => {
-                        input_data[idx] = p[0] as f32 / 255.0;
-                        input_data[channel_stride + idx] = p[1] as f32 / 255.0;
-                        input_data[2 * channel_stride + idx] = p[2] as f32 / 255.0;
-                    }
-                    NormalizationMode::Centered => {
-                        input_data[idx] = (p[0] as f32 / 255.0 - 0.5) / 1.0;
-                        input_data[channel_stride + idx] = (p[1] as f32 / 255.0 - 0.5) / 1.0;
-                        input_data[2 * channel_stride + idx] = (p[2] as f32 / 255.0 - 0.5) / 1.0;
-                    }
-                    NormalizationMode::Raw255 => {
-                        input_data[idx] = p[0] as f32;
-                        input_data[channel_stride + idx] = p[1] as f32;
-                        input_data[2 * channel_stride + idx] = p[2] as f32;
-                    }
-                    NormalizationMode::ImageNet => {
-                        input_data[idx] = (p[0] as f32 / 255.0 - 0.485) / 0.229;
-                        input_data[channel_stride + idx] = (p[1] as f32 / 255.0 - 0.456) / 0.224;
-                        input_data[2 * channel_stride + idx] =
-                            (p[2] as f32 / 255.0 - 0.406) / 0.225;
-                    }
-                }
+                input_data[idx] = crate::cv_ops::encode_pixel_channel(p[0], 0, normalize);
+                input_data[channel_stride + idx] =
+                    crate::cv_ops::encode_pixel_channel(p[1], 1, normalize);
+                input_data[2 * channel_stride + idx] =
+                    crate::cv_ops::encode_pixel_channel(p[2], 2, normalize);
             }
         }
 
@@ -308,18 +325,9 @@ impl AiEngine {
                 let g_val = out_slice[out_stride + idx];
                 let b_val = out_slice[2 * out_stride + idx];
 
-                let (r, g, b) = match normalize {
-                    NormalizationMode::Raw255 => (
-                        r_val.clamp(0.0, 255.0).round() as u8,
-                        g_val.clamp(0.0, 255.0).round() as u8,
-                        b_val.clamp(0.0, 255.0).round() as u8,
-                    ),
-                    _ => (
-                        (r_val.clamp(0.0, 1.0) * 255.0).round() as u8,
-                        (g_val.clamp(0.0, 1.0) * 255.0).round() as u8,
-                        (b_val.clamp(0.0, 1.0) * 255.0).round() as u8,
-                    ),
-                };
+                let r = crate::cv_ops::decode_pixel_channel(r_val, 0, normalize);
+                let g = crate::cv_ops::decode_pixel_channel(g_val, 1, normalize);
+                let b = crate::cv_ops::decode_pixel_channel(b_val, 2, normalize);
 
                 let orig_x = (x / scale).min(img.width() - 1);
                 let orig_y = (y / scale).min(img.height() - 1);

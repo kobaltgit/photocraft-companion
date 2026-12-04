@@ -524,49 +524,71 @@ fn test_integrity_linter_catches_all_forbidden_patterns() {
 #[test]
 fn test_companion_app_main_zero_plugin_command_sniffing() {
     let workspace_root = find_workspace_root();
-    let main_rs_path = workspace_root
-        .join("crates")
-        .join("companion_app")
-        .join("src")
-        .join("main.rs");
-    let content = fs::read_to_string(&main_rs_path)
-        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", main_rs_path.display()));
+    let target_files = [
+        workspace_root
+            .join("crates")
+            .join("companion_app")
+            .join("src")
+            .join("main.rs"),
+        workspace_root
+            .join("crates")
+            .join("companion_app")
+            .join("src")
+            .join("dispatcher.rs"),
+    ];
 
-    const ALLOWED_CORE_ACTIONS: &[&str] = &["tools.setColors", "raster.process", "cloud.process"];
+    const ALLOWED_CORE_ACTIONS: &[&str] = &[
+        "tools.setColors",
+        "raster.process",
+        "cloud.process",
+        "script.execute",
+    ];
 
-    let mut in_test_module = false;
-    for (line_idx, line) in content.lines().enumerate() {
-        let trimmed = strip_line_comment(line).trim();
-        if trimmed.contains("#[cfg(test)]") || trimmed.contains("mod tests") {
-            in_test_module = true;
-            continue;
-        }
-        if in_test_module {
-            continue;
-        }
+    for file_path in &target_files {
+        let content = fs::read_to_string(file_path)
+            .unwrap_or_else(|e| panic!("Failed to read {}: {e}", file_path.display()));
+        let file_name = file_path.file_name().unwrap().to_string_lossy();
 
-        if trimmed.contains("action.command")
-            && (trimmed.contains("==")
-                || trimmed.contains(".starts_with(")
-                || trimmed.contains(".contains("))
-        {
-            let is_allowed = ALLOWED_CORE_ACTIONS
-                .iter()
-                .any(|allowed| trimmed.contains(&format!("\"{allowed}\"")));
-            assert!(
-                is_allowed,
-                "Violation in main.rs line {}: forbidden action.command dispatch on '{}'. Allowed host dispatch actions are strictly: {:?}",
-                line_idx + 1,
-                trimmed,
-                ALLOWED_CORE_ACTIONS
-            );
+        let mut in_test_module = false;
+        for (line_idx, line) in content.lines().enumerate() {
+            let trimmed = strip_line_comment(line).trim();
+            if trimmed.contains("#[cfg(test)]") || trimmed.contains("mod tests") {
+                in_test_module = true;
+                continue;
+            }
+            if in_test_module {
+                continue;
+            }
+
+            if trimmed.contains("action.command")
+                && (trimmed.contains("==")
+                    || trimmed.contains(".starts_with(")
+                    || trimmed.contains(".contains("))
+            {
+                let is_allowed = ALLOWED_CORE_ACTIONS
+                    .iter()
+                    .any(|allowed| trimmed.contains(&format!("\"{allowed}\"")));
+                assert!(
+                    is_allowed,
+                    "Violation in {} line {}: forbidden action.command dispatch on '{}'. Allowed host dispatch actions are strictly: {:?}",
+                    file_name,
+                    line_idx + 1,
+                    trimmed,
+                    ALLOWED_CORE_ACTIONS
+                );
+            }
         }
     }
 }
 
 #[test]
 fn test_allowed_host_dispatch_invariant_catches_unauthorized_command() {
-    const ALLOWED_CORE_ACTIONS: &[&str] = &["tools.setColors", "raster.process", "cloud.process"];
+    const ALLOWED_CORE_ACTIONS: &[&str] = &[
+        "tools.setColors",
+        "raster.process",
+        "cloud.process",
+        "script.execute",
+    ];
 
     let valid_line = "if action.command == \"tools.setColors\" {";
     let is_valid = ALLOWED_CORE_ACTIONS

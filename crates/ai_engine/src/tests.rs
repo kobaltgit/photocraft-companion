@@ -25,6 +25,7 @@ fn test_generic_ai_plugin_manifest_binding() {
             size_mb: Some(68),
             url: None,
             sha256: None,
+            extra_files: vec![],
         }],
         ai: Some(AiPipelineConfig {
             task: AiTask::SuperResolution,
@@ -35,6 +36,8 @@ fn test_generic_ai_plugin_manifest_binding() {
             input_size: None,
             output_type: None,
             execution_provider: None,
+            pad_multiple: None,
+            blend_strength: None,
         }),
         ..Default::default()
     };
@@ -226,6 +229,7 @@ fn test_depth_map_plugin_manifest_binding() {
             size_mb: Some(99),
             url: None,
             sha256: None,
+            extra_files: vec![],
         }],
         ai: Some(AiPipelineConfig {
             task: AiTask::SegmentationMask,
@@ -236,6 +240,8 @@ fn test_depth_map_plugin_manifest_binding() {
             input_size: Some(518),
             output_type: Some(core_contracts::AiOutputType::GrayscaleLayer),
             execution_provider: None,
+            pad_multiple: None,
+            blend_strength: None,
         }),
         ..Default::default()
     };
@@ -367,6 +373,8 @@ fn test_enforce_execution_provider_preference() {
         input_size: None,
         output_type: None,
         execution_provider: Some(ExecutionProviderPreference::Auto),
+        pad_multiple: None,
+        blend_strength: None,
     };
     engine.enforce_execution_provider_preference(dummy_path, &cfg_auto);
     assert!(!engine
@@ -385,6 +393,8 @@ fn test_enforce_execution_provider_preference() {
         input_size: None,
         output_type: None,
         execution_provider: Some(ExecutionProviderPreference::Cpu),
+        pad_multiple: None,
+        blend_strength: None,
     };
     engine.enforce_execution_provider_preference(dummy_path, &cfg_cpu);
     assert!(engine
@@ -392,4 +402,161 @@ fn test_enforce_execution_provider_preference() {
         .lock()
         .unwrap()
         .contains(&dummy_path.to_path_buf()));
+}
+
+#[test]
+fn test_resolve_model_with_aux_requires_same_dir_and_supports_plugin_id() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "ai_resolve_aux_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let plugin_dir = temp_dir.join("p");
+    let models_dir = plugin_dir.join("models");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::write(models_dir.join("m.onnx"), b"onnx").unwrap();
+    std::fs::write(plugin_dir.join("m.onnx.data"), b"wrong dir").unwrap();
+
+    let engine = AiEngine::new(temp_dir.join("data"));
+    let req = ModelRequirement {
+        role: Some("primary".into()),
+        name: "m.onnx".into(),
+        required: true,
+        size_mb: Some(10),
+        url: None,
+        sha256: None,
+        extra_files: vec![core_contracts::ModelAuxFile {
+            name: "m.onnx.data".into(),
+            size_mb: Some(20),
+            url: None,
+            sha256: None,
+        }],
+    };
+
+    assert!(engine
+        .resolve_model_with_aux(&req, Some(&plugin_dir), Some("p"))
+        .is_none());
+
+    std::fs::write(models_dir.join("m.onnx.data"), b"weights").unwrap();
+    assert_eq!(
+        engine.resolve_model_with_aux(&req, Some(&plugin_dir), Some("p")),
+        Some(models_dir.join("m.onnx"))
+    );
+
+    // Also test data_dir/plugins/<id>/models fallback
+    let data_plugin_models = temp_dir
+        .join("data")
+        .join("plugins")
+        .join("remote_p")
+        .join("models");
+    std::fs::create_dir_all(&data_plugin_models).unwrap();
+    std::fs::write(data_plugin_models.join("r.onnx"), b"onnx").unwrap();
+    std::fs::write(data_plugin_models.join("r.onnx.data"), b"weights").unwrap();
+    let remote_req = ModelRequirement {
+        name: "r.onnx".into(),
+        extra_files: vec![core_contracts::ModelAuxFile {
+            name: "r.onnx.data".into(),
+            size_mb: None,
+            url: None,
+            sha256: None,
+        }],
+        ..req
+    };
+    assert_eq!(
+        engine.resolve_model_with_aux(&remote_req, None, Some("remote_p")),
+        Some(data_plugin_models.join("r.onnx"))
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_tiling_zero_dims_align_tile_size_and_blend_strength() {
+    let engine = AiEngine::new("nonexistent");
+    let empty = RgbaImage::new(0, 10);
+    let err = engine.run_tiled_rgb_inference(
+        std::path::Path::new("dummy.onnx"),
+        &empty,
+        1,
+        512,
+        16,
+        &NormalizationMode::ZeroToOne,
+        Some(64),
+    );
+    assert!(err.is_err());
+
+    assert_eq!(
+        crate::tiling::align_tile_size_to_multiple(500, 32, Some(64)),
+        512
+    );
+    assert_eq!(
+        crate::tiling::align_tile_size_to_multiple(512, 16, Some(64)),
+        512
+    );
+    assert_eq!(
+        crate::tiling::align_tile_size_to_multiple(500, 32, None),
+        500
+    );
+
+    let orig = RgbaImage::from_pixel(2, 2, Rgba([0, 100, 200, 123]));
+    let proc_img = RgbaImage::from_pixel(2, 2, Rgba([200, 200, 0, 255]));
+    let half = crate::cv_ops::blend_rgb_preserving_alpha(&orig, &proc_img, 0.5);
+    assert_eq!(half.get_pixel(0, 0), &Rgba([100, 150, 100, 123]));
+}
+
+#[test]
+fn test_find_onnxruntime_in_candidates_priority_and_validation() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "ort_candidates_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    // Empty or non-existent candidates -> None
+    assert_eq!(crate::loader::find_onnxruntime_in_candidates(&[]), None);
+    let missing = temp_dir.join("missing").join("libonnxruntime.so");
+    assert_eq!(
+        crate::loader::find_onnxruntime_in_candidates(std::slice::from_ref(&missing)),
+        None
+    );
+
+    // Directory matching candidate path must be ignored
+    let dir_as_lib = temp_dir.join("dir_lib");
+    std::fs::create_dir_all(&dir_as_lib).unwrap();
+    assert_eq!(
+        crate::loader::find_onnxruntime_in_candidates(std::slice::from_ref(&dir_as_lib)),
+        None
+    );
+
+    // Priority: libonnxruntime.so before libonnxruntime.so.1; ignores directory before them
+    let so_path = temp_dir.join("libonnxruntime.so");
+    let so_1_path = temp_dir.join("libonnxruntime.so.1");
+    std::fs::write(&so_1_path, b"fake so.1").unwrap();
+    assert_eq!(
+        crate::loader::find_onnxruntime_in_candidates(&[
+            dir_as_lib.clone(),
+            missing.clone(),
+            so_path.clone(),
+            so_1_path.clone(),
+        ]),
+        Some(so_1_path.clone())
+    );
+
+    std::fs::write(&so_path, b"fake so").unwrap();
+    assert_eq!(
+        crate::loader::find_onnxruntime_in_candidates(&[
+            dir_as_lib,
+            missing,
+            so_path.clone(),
+            so_1_path,
+        ]),
+        Some(so_path)
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
 }

@@ -1,9 +1,7 @@
-use crate::{DocumentInfo, Result};
-use async_trait::async_trait;
-use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+
+pub use super::context::*;
 
 use super::action::{AlgorithmConfig, PluginCommandStep, SubAction};
 use super::pipeline::AiPipelineConfig;
@@ -130,6 +128,24 @@ pub enum PluginType {
     InteractiveUi,
 }
 
+/// Auxiliary model file (e.g. `.onnx.data` external weights) colocated in the same folder as the main `.onnx`
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelAuxFile {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+/// Validates that a model filename is a non-empty pure filename without path traversal.
+pub fn is_safe_model_filename(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty() && !name.contains("..") && !name.contains('/') && !name.contains('\\')
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelRequirement {
     #[serde(default)]
@@ -141,16 +157,23 @@ pub struct ModelRequirement {
     pub url: Option<String>,
     #[serde(default)]
     pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_files: Vec<ModelAuxFile>,
 }
 
 impl PluginManifest {
     pub fn is_model_installed(&self, model: &ModelRequirement) -> bool {
-        // Enforce strict model isolation: model name must be a pure filename without path traversal
-        if model.name.contains("..") || model.name.contains('/') || model.name.contains('\\') {
+        // Enforce strict model isolation: model and auxiliary names must be pure filenames without path traversal
+        if !is_safe_model_filename(&model.name)
+            || model
+                .extra_files
+                .iter()
+                .any(|f| !is_safe_model_filename(&f.name))
+        {
             return false;
         }
 
-        let is_valid_file = |path: &PathBuf| {
+        let is_valid_file = |path: &Path| {
             if let Ok(meta) = std::fs::metadata(path) {
                 meta.is_file()
                     && meta.len() > 0
@@ -163,37 +186,46 @@ impl PluginManifest {
             }
         };
 
+        let dir_has_all_files = |dir: &Path| {
+            is_valid_file(&dir.join(&model.name))
+                && model
+                    .extra_files
+                    .iter()
+                    .all(|f| is_valid_file(&dir.join(&f.name)))
+        };
+
         if let Some(ref dir) = self.plugin_dir {
-            let direct = dir.join("models").join(&model.name);
-            if is_valid_file(&direct) {
+            if dir_has_all_files(&dir.join("models")) {
                 return true;
             }
-            let flat = dir.join(&model.name);
-            if is_valid_file(&flat) {
+            if dir_has_all_files(dir) {
                 return true;
             }
         }
         // Fallback global check in models/
-        let global = PathBuf::from("models").join(&model.name);
-        if is_valid_file(&global) {
+        if dir_has_all_files(&PathBuf::from("models")) {
             return true;
         }
-        let user_models = crate::user_data_dir().join("models").join(&model.name);
-        if is_valid_file(&user_models) {
+        if dir_has_all_files(&crate::user_data_dir().join("models")) {
             return true;
         }
-        let user_plugin_models = crate::user_data_dir()
-            .join("plugins")
-            .join(&self.id)
-            .join("models")
-            .join(&model.name);
-        if is_valid_file(&user_plugin_models) {
+        if dir_has_all_files(
+            &crate::user_data_dir()
+                .join("plugins")
+                .join(&self.id)
+                .join("models"),
+        ) {
             return true;
         }
-        let fallback = PathBuf::from("PhotoCraftData")
-            .join("models")
-            .join(&model.name);
-        is_valid_file(&fallback)
+        if dir_has_all_files(
+            &PathBuf::from("PhotoCraftData")
+                .join("plugins")
+                .join(&self.id)
+                .join("models"),
+        ) {
+            return true;
+        }
+        dir_has_all_files(&PathBuf::from("PhotoCraftData").join("models"))
     }
 
     pub fn all_models_installed(&self) -> bool {
@@ -204,11 +236,10 @@ impl PluginManifest {
     }
 
     pub fn required_models_installed(&self) -> bool {
-        let required_models: Vec<_> = self.models.iter().filter(|m| m.required).collect();
-        if required_models.is_empty() {
-            return self.all_models_installed();
-        }
-        required_models.iter().all(|m| self.is_model_installed(m))
+        self.models
+            .iter()
+            .filter(|m| m.required)
+            .all(|m| self.is_model_installed(m))
     }
 
     pub fn model_by_role(&self, role: &str) -> Option<&ModelRequirement> {
@@ -342,190 +373,6 @@ impl Default for PluginManifest {
             interactive_ui: None,
             enabled: true,
             plugin_dir: None,
-        }
-    }
-}
-
-/// Execution status of an action for floating UI HUD visualization and progress tracking
-#[derive(Debug, Clone)]
-pub enum ExecutionState {
-    Idle,
-    Running {
-        action_id: String,
-        action_name: String,
-        started_at: std::time::Instant,
-    },
-    Success {
-        action_name: String,
-        message: String,
-        duration_secs: f32,
-        finished_at: std::time::Instant,
-    },
-    Error {
-        action_name: String,
-        error: String,
-        finished_at: std::time::Instant,
-    },
-}
-
-pub type SharedExecutionStatus = Arc<std::sync::Mutex<ExecutionState>>;
-
-/// Context provided to a plugin during execution
-pub struct PluginContext {
-    pub document: DocumentInfo,
-    pub models_dir: PathBuf,
-    pub plugin_dir: PathBuf,
-    pub client: Arc<dyn BridgeOperations + Send + Sync>,
-    pub sub_action_id: Option<String>,
-}
-
-impl PluginContext {
-    pub fn new(
-        document: DocumentInfo,
-        models_dir: PathBuf,
-        plugin_dir: PathBuf,
-        client: Arc<dyn BridgeOperations + Send + Sync>,
-    ) -> Self {
-        Self {
-            document,
-            models_dir,
-            plugin_dir,
-            client,
-            sub_action_id: None,
-        }
-    }
-
-    pub fn with_sub_action(mut self, sub_action_id: Option<String>) -> Self {
-        self.sub_action_id = sub_action_id;
-        self
-    }
-}
-
-/// Abstraction over PhotoCraft bridge operations for plugin isolation
-#[async_trait]
-pub trait BridgeOperations {
-    async fn execute_command(
-        &self,
-        command: &str,
-        params: serde_json::Value,
-    ) -> Result<serde_json::Value>;
-    async fn copy_active_layer_image(&self) -> Result<RgbaImage>;
-    async fn paste_image_in_place(&self, image: &RgbaImage) -> Result<serde_json::Value>;
-    async fn rename_layer(&self, layer_id: u64, new_name: &str) -> Result<serde_json::Value>;
-    async fn set_layer_props(
-        &self,
-        layer_id: u64,
-        props: serde_json::Value,
-    ) -> Result<serde_json::Value> {
-        let mut full_props = props;
-        if let Some(map) = full_props.as_object_mut() {
-            map.entry("layer")
-                .or_insert_with(|| serde_json::json!(layer_id));
-            map.entry("layerId")
-                .or_insert_with(|| serde_json::json!(layer_id));
-        }
-        self.execute_command("layer.setProps", full_props).await
-    }
-    async fn get_document_info(&self) -> Result<DocumentInfo>;
-    async fn deselect(&self) -> Result<serde_json::Value> {
-        self.execute_command("select.deselect", serde_json::json!({}))
-            .await
-    }
-    async fn merge_down(&self) -> Result<serde_json::Value> {
-        self.execute_command("layer.mergeDown", serde_json::json!({}))
-            .await
-    }
-    async fn copy_active_layer_and_selection_mask(
-        &self,
-    ) -> Result<(RgbaImage, Option<image::GrayImage>)> {
-        let doc = self.get_document_info().await?;
-        if !doc.has_selection {
-            let img = self.copy_active_layer_image().await?;
-            return Ok((img, None));
-        }
-
-        let cutout = self.copy_active_layer_image().await?;
-        let _ = self
-            .execute_command("select.deselect", serde_json::json!({}))
-            .await;
-        let full_img = self.copy_active_layer_image().await?;
-        let _ = self
-            .execute_command("select.reselect", serde_json::json!({}))
-            .await;
-
-        let (w, h) = (full_img.width(), full_img.height());
-        let mut mask = image::GrayImage::new(w, h);
-        let (bx0, by0) = doc
-            .selection_bounds
-            .map(|b| (b[0] as i64, b[1] as i64))
-            .unwrap_or((0, 0));
-        let (lx, ly) = doc
-            .active_layer_bounds
-            .map(|b| (b[0] as i64, b[1] as i64))
-            .unwrap_or((0, 0));
-
-        for cy in 0..cutout.height() {
-            for cx in 0..cutout.width() {
-                if cutout.get_pixel(cx, cy)[3] > 0 {
-                    let canvas_x = bx0 + cx as i64;
-                    let canvas_y = by0 + cy as i64;
-                    let layer_x = canvas_x - lx;
-                    let layer_y = canvas_y - ly;
-
-                    if layer_x >= 0 && layer_x < w as i64 && layer_y >= 0 && layer_y < h as i64 {
-                        mask.put_pixel(layer_x as u32, layer_y as u32, image::Luma([255]));
-                    }
-                }
-            }
-        }
-
-        Ok((full_img, Some(mask)))
-    }
-}
-
-/// Core interface implemented by any PhotoCraft plugin
-#[async_trait]
-pub trait Plugin: Send + Sync {
-    /// Unique plugin identifier
-    fn id(&self) -> &str;
-
-    /// Plugin manifest
-    fn manifest(&self) -> &PluginManifest;
-
-    /// Execute the primary plugin action
-    async fn execute(&self, ctx: &PluginContext) -> Result<PluginResult>;
-}
-
-/// Execution result returned by a plugin
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PluginResult {
-    pub success: bool,
-    pub message: String,
-    pub data: Option<serde_json::Value>,
-}
-
-impl PluginResult {
-    pub fn ok(msg: impl Into<String>) -> Self {
-        Self {
-            success: true,
-            message: msg.into(),
-            data: None,
-        }
-    }
-
-    pub fn ok_with_data(msg: impl Into<String>, data: serde_json::Value) -> Self {
-        Self {
-            success: true,
-            message: msg.into(),
-            data: Some(data),
-        }
-    }
-
-    pub fn err(msg: impl Into<String>) -> Self {
-        Self {
-            success: false,
-            message: msg.into(),
-            data: None,
         }
     }
 }

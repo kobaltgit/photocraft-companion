@@ -44,6 +44,8 @@ impl Plugin for GenericAiPlugin {
             input_size: None,
             output_type: None,
             execution_provider: None,
+            pad_multiple: None,
+            blend_strength: None,
         });
 
         // 1. Locate model
@@ -56,7 +58,11 @@ impl Plugin for GenericAiPlugin {
 
         let model_path = self
             .engine
-            .resolve_model_path(&model_req.name, self.manifest.plugin_dir.as_deref())
+            .resolve_model_with_aux(
+                model_req,
+                self.manifest.plugin_dir.as_deref(),
+                Some(&self.manifest.id),
+            )
             .ok_or_else(|| {
                 CompanionError::Plugin(format!(
                     "ONNX model '{}' not found. Please download it or install plugin package.",
@@ -230,7 +236,7 @@ impl Plugin for GenericAiPlugin {
 ///
 /// Returns `img.clone()` untouched if no expansion is needed (missing bounds, zero
 /// offset, canvas size unknown, or size mismatch such as super-resolution output).
-pub(crate) fn bake_layer_offset_onto_canvas(
+pub fn bake_layer_offset_onto_canvas(
     img: &RgbaImage,
     layer_bounds: Option<[i32; 4]>,
     canvas_w: u32,

@@ -24,8 +24,11 @@ mod algorithm_engine;
 mod cloud_engine;
 mod discovery;
 mod dispatcher;
+mod linux_desktop;
 mod raster;
+mod script_runtime;
 mod session_sync;
+mod single_instance;
 mod win32_theme;
 mod workflow_engine;
 
@@ -36,12 +39,47 @@ fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     info!("PhotoCraft Companion starting up on main OS thread...");
 
+    let args: Vec<String> = std::env::args().collect();
+    let is_test_run = args.iter().any(|a| a == "--test" || a == "--benchmark");
+    let is_daemon_only = args.iter().any(|a| a == "--daemon" || a == "-d");
+    let mut start_with_manager = args.iter().any(|a| a == "--manager" || a == "-m");
+
+    let plugins_dir = find_plugins_dir();
+    let data_dir = find_photocraft_data_dir();
+    let restore_toolbar_flag = Arc::new(AtomicBool::new(false));
+    let open_manager_flag = Arc::new(AtomicBool::new(false));
+    let egui_ctx_holder = Arc::new(std::sync::Mutex::new(None::<overlay_ui::egui::Context>));
+
+    let _single_instance_guard = if !is_test_run {
+        let wake_cmd = if start_with_manager {
+            single_instance::WakeCommand::Manager
+        } else {
+            single_instance::WakeCommand::Show
+        };
+        match single_instance::try_acquire_or_wake(
+            &data_dir,
+            wake_cmd,
+            restore_toolbar_flag.clone(),
+            open_manager_flag.clone(),
+            egui_ctx_holder.clone(),
+        ) {
+            single_instance::SingleInstanceStatus::Acquired(guard) => Some(guard),
+            single_instance::SingleInstanceStatus::AlreadyRunningWoken => {
+                info!("PhotoCraft Companion is already running; forwarded wakeup command.");
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+
     // On Linux, the GTK library must be initialized on the main thread before creating any
     // tray icons or menu items, otherwise tray-icon/libappindicator panics immediately.
     #[cfg(target_os = "linux")]
     let gtk_initialized = match gtk::init() {
         Ok(_) => {
             info!("GTK initialized successfully on Linux main thread.");
+            linux_desktop::ensure_user_desktop_entry();
             true
         }
         Err(e) => {
@@ -52,8 +90,6 @@ fn main() -> anyhow::Result<()> {
     #[cfg(not(target_os = "linux"))]
     let gtk_initialized = true;
 
-    let plugins_dir = find_plugins_dir();
-    let data_dir = find_photocraft_data_dir();
     let prefs_path = data_dir.join("preferences.json");
     let theme_mode = ThemeMode::from_preferences(&prefs_path);
 
@@ -87,9 +123,18 @@ fn main() -> anyhow::Result<()> {
     let algo_factory: core_contracts::AlgorithmPluginFactory =
         Arc::new(move |manifest| Ok(Arc::new(GenericAlgorithmPlugin::new(manifest.clone()))));
 
+    let ai_for_script = ai.clone();
+    let script_factory: core_contracts::ScriptPluginFactory = Arc::new(move |manifest| {
+        Ok(Arc::new(script_runtime::GenericScriptPlugin::new(
+            manifest.clone(),
+            ai_for_script.clone(),
+        )))
+    });
+
     let mut registry = PluginRegistry::new(&plugins_dir)
         .with_ai_factory(ai_factory)
-        .with_algorithm_factory(algo_factory);
+        .with_algorithm_factory(algo_factory)
+        .with_script_factory(script_factory);
 
     // Scan for all plugins (No-Code, Native AI, Native Algorithm, Script, CLI) automatically from `plugins/`
     let _loaded = registry.scan_and_load()?;
@@ -188,11 +233,6 @@ fn main() -> anyhow::Result<()> {
         }
     });
 
-    let args: Vec<String> = std::env::args().collect();
-    let is_test_run = args.iter().any(|a| a == "--test" || a == "--benchmark");
-    let is_daemon_only = args.iter().any(|a| a == "--daemon" || a == "-d");
-    let start_with_manager = args.iter().any(|a| a == "--manager" || a == "-m");
-
     // Initialize System Tray Icon on the main OS thread using user's SVG icon
     let tray_icon = if gtk_initialized {
         let app_cfg = core_contracts::CompanionConfig::load_or_default(&config_path);
@@ -256,6 +296,7 @@ fn main() -> anyhow::Result<()> {
                     plugin_dir: p_dir,
                     client: client_test.clone(),
                     sub_action_id: None,
+                    params: None,
                 };
                 let t0 = Instant::now();
                 match reg_test.execute(&manifest.id, &ctx).await {
@@ -292,7 +333,7 @@ fn main() -> anyhow::Result<()> {
         &rt,
         action_rx,
         client_exec,
-        registry_exec,
+        registry_exec.clone(),
         data_dir_exec,
         plugins_dir_exec,
         config_path_exec,
@@ -315,7 +356,6 @@ fn main() -> anyhow::Result<()> {
         DynamicToolEngine::new_with_language(&manifests, Some(ipc_action_tx.clone()), current_lang);
     dyn_engine.set_config_path(config_path.clone());
     let dynamic_engine = Arc::new(std::sync::Mutex::new(dyn_engine));
-    let egui_ctx_holder = Arc::new(std::sync::Mutex::new(None::<overlay_ui::egui::Context>));
 
     // IPC action execution worker for interactive dynamic plugins (e.g. Rhai scripts, palette harmony)
     let client_ipc = client.clone();
@@ -327,23 +367,24 @@ fn main() -> anyhow::Result<()> {
         &rt_handle,
         ipc_action_rx,
         client_ipc,
+        registry_exec,
         dynamic_engine_ipc,
         egui_ctx_holder_ipc,
+        exec_status.clone(),
+        data_dir.clone(),
+        plugins_dir.clone(),
         config_path_ipc,
+        prefs_path.clone(),
     );
 
     if is_daemon_only {
         println!("\nPhotoCraft Companion is active in system tray! (Press Ctrl+C to stop)");
-        // Register direct tray exit handler for daemon mode
-        tray_icon::menu::MenuEvent::set_event_handler(Some(|event: tray_icon::menu::MenuEvent| {
-            if event.id.as_ref() == "tray_exit" {
-                info!("Tray exit clicked in daemon mode, terminating.");
-                std::process::exit(0);
-            }
-        }));
-
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(500));
+        if single_instance::wait_for_daemon_wakeup(
+            &restore_toolbar_flag,
+            &open_manager_flag,
+            linux_desktop::pump_gtk_events,
+        ) {
+            start_with_manager = true;
         }
     }
 
@@ -447,7 +488,7 @@ fn main() -> anyhow::Result<()> {
     let is_process_running: Arc<dyn Fn() -> bool + Send + Sync> =
         Arc::new(photocraft_bridge::PhotoCraftClient::is_photocraft_process_running);
 
-    overlay_ui::launch_companion_overlay(
+    overlay_ui::launch_companion_overlay_with_extras(
         buttons,
         manifests,
         prefs_path,
@@ -464,6 +505,11 @@ fn main() -> anyhow::Result<()> {
         egui_ctx_holder,
         Some(is_process_running),
         Some(plugins_dir),
+        overlay_ui::OverlayLaunchExtras {
+            main_thread_tick: Some(Box::new(linux_desktop::pump_gtk_events)),
+            restore_toolbar_flag: Some(restore_toolbar_flag),
+            open_manager_flag: Some(open_manager_flag),
+        },
     )?;
 
     Ok(())
