@@ -69,9 +69,6 @@ pub fn ensure_user_desktop_entry() {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn ensure_user_desktop_entry() {}
-
 /// Pump pending GTK events on the main thread so `libappindicator3` / `tray-icon` stays responsive.
 #[cfg(target_os = "linux")]
 pub fn pump_gtk_events() {
