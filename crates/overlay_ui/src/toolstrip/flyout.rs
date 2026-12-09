@@ -42,7 +42,8 @@ impl ToolstripApp {
             }
         }
 
-        let vp = egui::ViewportBuilder::default()
+        let mut vp = egui::ViewportBuilder::default()
+            .with_app_id("photocraft-companion")
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
@@ -50,6 +51,11 @@ impl ToolstripApp {
             .with_taskbar(false)
             .with_position(flyout_pos)
             .with_inner_size(egui::vec2(flyout_w, flyout_h));
+        if let Some(icon) =
+            crate::icons::get_egui_icon_data(crate::icons::get_system_window_icon_size())
+        {
+            vp = vp.with_icon(icon);
+        }
 
         let mut chosen_sub = None;
         let mut should_close = false;

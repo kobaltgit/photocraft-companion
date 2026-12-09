@@ -28,48 +28,122 @@ pub fn is_avx_supported() -> bool {
     }
 }
 
-/// Find onnxruntime shared library across common search paths
-pub fn find_onnxruntime_dll() -> Option<PathBuf> {
+fn platform_ort_lib_names() -> &'static [&'static str] {
     #[cfg(target_os = "windows")]
-    let lib_name = "onnxruntime.dll";
+    {
+        &["onnxruntime.dll"]
+    }
     #[cfg(target_os = "linux")]
-    let lib_name = "libonnxruntime.so";
+    {
+        &["libonnxruntime.so", "libonnxruntime.so.1"]
+    }
     #[cfg(target_os = "macos")]
-    let lib_name = "libonnxruntime.dylib";
+    {
+        &["libonnxruntime.dylib"]
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        &["libonnxruntime.so"]
+    }
+}
 
-    // 1. Next to the current executable
+/// Build the ordered list of candidate paths for the ONNX Runtime shared library.
+pub fn onnxruntime_search_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let lib_names = platform_ort_lib_names();
+
+    // 1. Explicit ORT_DYLIB_PATH override (if set and non-empty)
+    if let Ok(env_path) = std::env::var("ORT_DYLIB_PATH") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
+        }
+    }
+
+    // 2. Next to the current executable (and Contents/Frameworks on macOS)
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(parent) = exe_path.parent() {
-            let candidate = parent.join(lib_name);
-            if candidate.exists() {
-                return Some(candidate);
+            for name in lib_names {
+                candidates.push(parent.join(name));
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(contents_dir) = parent.parent() {
+                let frameworks_dir = contents_dir.join("Frameworks");
+                for name in lib_names {
+                    candidates.push(frameworks_dir.join(name));
+                }
             }
         }
     }
 
-    // 2. Relative to current working directory
-    let cwd_candidate = PathBuf::from(lib_name);
-    if cwd_candidate.exists() {
-        return Some(cwd_candidate);
+    // 3. Relative to current working directory, PhotoCraftData/, target/release/, target/debug/
+    for name in lib_names {
+        candidates.push(PathBuf::from(name));
+    }
+    let data_dir = PathBuf::from("PhotoCraftData");
+    for name in lib_names {
+        candidates.push(data_dir.join(name));
+    }
+    let target_rel = PathBuf::from("target").join("release");
+    for name in lib_names {
+        candidates.push(target_rel.join(name));
+    }
+    let target_deb = PathBuf::from("target").join("debug");
+    for name in lib_names {
+        candidates.push(target_deb.join(name));
     }
 
-    // 3. In PhotoCraftData directory
-    let data_candidate = PathBuf::from("PhotoCraftData").join(lib_name);
-    if data_candidate.exists() {
-        return Some(data_candidate);
+    // 4. Linux package and system library directories
+    #[cfg(target_os = "linux")]
+    {
+        let linux_dirs = [
+            "/usr/share/photocraft-companion",
+            "/usr/lib64",
+            "/usr/lib/x86_64-linux-gnu",
+            "/usr/lib/aarch64-linux-gnu",
+            "/usr/local/lib",
+            "/usr/lib",
+        ];
+        for dir in linux_dirs {
+            let dir_path = PathBuf::from(dir);
+            for name in lib_names {
+                candidates.push(dir_path.join(name));
+            }
+        }
     }
 
-    // 4. In target/release or target/debug for tests and local dev
-    let target_rel = PathBuf::from("target").join("release").join(lib_name);
-    if target_rel.exists() {
-        return Some(target_rel);
-    }
-    let target_deb = PathBuf::from("target").join("debug").join(lib_name);
-    if target_deb.exists() {
-        return Some(target_deb);
+    // 5. Directories from LD_LIBRARY_PATH (Linux), DYLD_LIBRARY_PATH (macOS), PATH (Windows)
+    #[cfg(target_os = "linux")]
+    let search_env_var = "LD_LIBRARY_PATH";
+    #[cfg(target_os = "macos")]
+    let search_env_var = "DYLD_LIBRARY_PATH";
+    #[cfg(target_os = "windows")]
+    let search_env_var = "PATH";
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    let search_env_var = "LD_LIBRARY_PATH";
+
+    if let Some(paths_val) = std::env::var_os(search_env_var) {
+        for dir in std::env::split_paths(&paths_val) {
+            if !dir.as_os_str().is_empty() {
+                for name in lib_names {
+                    candidates.push(dir.join(name));
+                }
+            }
+        }
     }
 
-    None
+    candidates
+}
+
+/// Return the first candidate path that points to an existing regular file (ignoring directories).
+pub fn find_onnxruntime_in_candidates(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates.iter().find(|path| path.is_file()).cloned()
+}
+
+/// Find onnxruntime shared library across common search paths
+pub fn find_onnxruntime_dll() -> Option<PathBuf> {
+    let candidates = onnxruntime_search_candidates();
+    find_onnxruntime_in_candidates(&candidates)
 }
 
 /// Thread-safe one-time dynamic initialization of ONNX Runtime
@@ -79,7 +153,8 @@ pub fn ensure_ort_initialized() -> Result<()> {
         let avx = is_avx_supported();
         tracing::info!("Host CPU capabilities: AVX={}, AVX2={}", avx, avx2);
 
-        if let Some(dll_path) = find_onnxruntime_dll() {
+        let candidates = onnxruntime_search_candidates();
+        if let Some(dll_path) = find_onnxruntime_in_candidates(&candidates) {
             tracing::info!(
                 "Loading ONNX Runtime dynamically from: {}",
                 dll_path.display()
@@ -95,11 +170,18 @@ pub fn ensure_ort_initialized() -> Result<()> {
                 )),
             }
         } else {
-            tracing::info!(
-                "No local ONNX Runtime library found on disk, falling back to system loader"
+            let checked_list = candidates
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            tracing::error!(
+                "ONNX Runtime shared library not found in any candidate path: [{}]",
+                checked_list
             );
-            let _ = ort::init().with_name("photocraft_companion").commit();
-            None
+            Some(format!(
+                "ONNX Runtime shared library not found. Set ORT_DYLIB_PATH or place the library next to the executable. Checked paths: [{checked_list}]"
+            ))
         }
     });
 

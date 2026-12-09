@@ -29,6 +29,8 @@ pub struct RegistryModelEntry {
     pub size_mb: Option<u64>,
     pub url: Option<String>,
     pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_files: Vec<core_contracts::ModelAuxFile>,
 }
 
 #[derive(Debug)]

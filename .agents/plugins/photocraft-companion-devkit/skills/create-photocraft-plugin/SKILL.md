@@ -53,19 +53,35 @@ description: Пошаговое создание нового автономно
     "task": "segmentation_mask",
     "input_size": 1024,
     "normalize": "image_net",
-    "output_type": "grayscale_layer"
+    "output_type": "grayscale_layer",
+    "execution_provider": "auto",
+    "pad_multiple": 32,
+    "blend_strength": 1.0
   },
   "models": [
     {
+      "role": "primary",
       "name": "model.onnx",
       "required": true,
       "size_mb": 99,
       "url": "https://huggingface.co/...",
-      "sha256": "afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c"
+      "sha256": "afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c",
+      "extra_files": [
+        {
+          "name": "model.onnx.data",
+          "size_mb": 210,
+          "url": "https://huggingface.co/...",
+          "sha256": "..."
+        }
+      ]
     }
   ]
 }
 ```
+
+Доступные значения `normalize`: `"zero_to_one"`, `"centered"`, `"minus_one_to_one"`, `"raw_255"`, `"image_net"`.
+Доступные значения `execution_provider`: `"auto"` (DirectML с откатом на CPU), `"cpu"`, `"direct_ml"`.
+Для крупных моделей с внешним файлом весов используйте `"extra_files"` (основной и дополнительные файлы проверяются и скачиваются вместе в одной папке; `*.onnx` и `*.data` исключаются из `.pcpl` и Git).
 
 ### Вариант Б: Алгоритмический плагин (`native_algorithm`)
 ```json
@@ -170,9 +186,36 @@ description: Пошаговое создание нового автономно
   }
 }
 ```
-Рядом создается скрипт `plugins/<id_плагина>/logic.rhai` с хуками `on_state_changed(state)`, `on_session_colors(fg_hex, bg_hex, state)` и `on_selection_state(has_selection, bounds, state)`.
+Рядом создается скрипт `plugins/<id_плагина>/logic.rhai` с хуками `on_state_changed(state)`, `on_session_colors(fg_hex, bg_hex, state)`, `on_selection_state(has_selection, bounds, state)` и `on_revision(revision, state)`.
 
 Для неразрушающего стека операций доступен виджет `modifier_stack` с шевронами перестановки шагов и автосохранением порядка.
+
+### Вариант Д: Скриптовый ИИ/CV-пайплайн (`script`)
+Многошаговые локальные пайплайны на Rhai через поле `"entrypoint"` с нативными Rust-хендлами (`source_img()`, `selection_mask()`, `has_selection()`, `mask_value_at()`, `sub_action()`, `params()`, `has_model(role)`, `ai_run_tensors(role, img_h, opts)`, `ai_run_image(role, img_h, opts)`, `reflect_pad()`, `crop_img()`, `decode_anchors()`, `solve_affine()`, `invert_affine()`, `warp_affine()`, `match_color()`, `blend_affine()`, `set_output_img()`):
+```json
+{
+  "id": "script.photocraft.plugins.multi_stage",
+  "name": "Multi-Stage Pipeline",
+  "name_ru": "Многошаговый конвейер",
+  "version": "1.0.0",
+  "author": "kobaltGIT",
+  "description": "Multi-stage AI and CV workflow",
+  "plugin_type": "script",
+  "entrypoint": "pipeline.rhai",
+  "icon": "icon.svg",
+  "models": [
+    {
+      "role": "primary",
+      "name": "model.onnx",
+      "required": true,
+      "size_mb": 120,
+      "url": "https://huggingface.co/...",
+      "sha256": "..."
+    }
+  ]
+}
+```
+Если плагин типа `"script"` также использует панель `interactive_ui`, вызов фонового скрипта из UI выполняется через `execute_command("script.execute", #{ plugin_id: "...", sub_action_id: (), params: #{} })`. Для таких плагинов с секцией `models` в `README.md` также обязательны ссылки на веса моделей.
 
 ### Интернационализация (i18n): словарь `locales` и канонические параметры
 1. **Словарь `locales` в `plugin.json`:**
@@ -191,7 +234,7 @@ description: Пошаговое создание нового автономно
 
 ## Шаг 3. Векторная иконка и веса модели
 1. Создайте адаптивную векторную иконку `icon.svg` (`viewBox="0 0 24 24"`, `stroke="currentColor"`).
-2. Веса модели `.onnx` никогда не коммитятся в Git (строго в `.gitignore`). Проверьте доступность ссылки `url` в `models`.
+2. Веса моделей (`*.onnx`, `*.onnx.data`, `*.data`) никогда не коммитятся в Git (строго в `.gitignore`) и не пакуются в `.pcpl`. Проверьте доступность `url` и SHA-256 в `models` и `extra_files`.
 
 ## Шаг 4. Обязательное создание `README.md` плагина (Mandatory)
 Каждый плагин **обязан** содержать `plugins/<id_плагина>/README.md` со следующей структурой:

@@ -1,6 +1,13 @@
-﻿use super::*;
+use super::*;
 use crate::icons::{get_egui_icon_data, get_system_window_icon_size};
 use eframe::egui;
+
+#[derive(Default)]
+pub struct OverlayLaunchExtras {
+    pub main_thread_tick: Option<Box<dyn FnMut()>>,
+    pub restore_toolbar_flag: Option<Arc<AtomicBool>>,
+    pub open_manager_flag: Option<Arc<AtomicBool>>,
+}
 
 /// Helper function to launch the unified floating companion overlay
 #[allow(clippy::too_many_arguments)]
@@ -21,6 +28,48 @@ pub fn launch_companion_overlay(
     egui_ctx_holder: Arc<std::sync::Mutex<Option<egui::Context>>>,
     is_process_running: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     plugins_dir: Option<std::path::PathBuf>,
+) -> anyhow::Result<()> {
+    launch_companion_overlay_with_extras(
+        buttons,
+        manifests,
+        prefs_path,
+        start_with_manager,
+        is_connected,
+        action_tx,
+        tray_icon_handle,
+        exec_status,
+        connection_state,
+        on_token_saved,
+        on_launch_requested,
+        ipc_action_tx,
+        dynamic_engine,
+        egui_ctx_holder,
+        is_process_running,
+        plugins_dir,
+        OverlayLaunchExtras::default(),
+    )
+}
+
+/// Helper function to launch the unified floating companion overlay with extra main-thread hooks/flags
+#[allow(clippy::too_many_arguments)]
+pub fn launch_companion_overlay_with_extras(
+    buttons: Vec<ButtonConfig>,
+    manifests: Vec<core_contracts::PluginManifest>,
+    prefs_path: impl Into<std::path::PathBuf>,
+    start_with_manager: bool,
+    is_connected: Arc<AtomicBool>,
+    action_tx: Option<UnboundedSender<String>>,
+    tray_icon_handle: Arc<std::sync::Mutex<Option<tray_icon::TrayIcon>>>,
+    exec_status: Option<core_contracts::SharedExecutionStatus>,
+    connection_state: Option<Arc<std::sync::RwLock<core_contracts::ConnectionState>>>,
+    on_token_saved: Option<Arc<dyn Fn(Option<String>) + Send + Sync>>,
+    on_launch_requested: Option<Arc<dyn Fn() + Send + Sync>>,
+    ipc_action_tx: Option<UnboundedSender<core_contracts::PluginIpcAction>>,
+    dynamic_engine: Arc<std::sync::Mutex<DynamicToolEngine>>,
+    egui_ctx_holder: Arc<std::sync::Mutex<Option<egui::Context>>>,
+    is_process_running: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    plugins_dir: Option<std::path::PathBuf>,
+    extras: OverlayLaunchExtras,
 ) -> anyhow::Result<()> {
     let mut app = CompanionOverlayApp::new(
         buttons,
@@ -44,6 +93,22 @@ pub fn launch_companion_overlay(
     if let Some(cb) = is_process_running {
         app = app.with_process_detector(cb);
     }
+    if let Some(tick) = extras.main_thread_tick {
+        app = app.with_main_thread_tick(tick);
+    }
+    match (extras.restore_toolbar_flag, extras.open_manager_flag) {
+        (Some(restore), Some(manager)) => {
+            app = app.with_tray_flags(restore, manager);
+        }
+        (restore_opt, manager_opt) => {
+            if let Some(restore) = restore_opt {
+                app.restore_toolbar_flag = restore;
+            }
+            if let Some(manager) = manager_opt {
+                app.open_manager_flag = manager;
+            }
+        }
+    }
     if start_with_manager {
         app.show_manager = true;
         app.manager_just_opened = true;
@@ -59,6 +124,7 @@ pub fn launch_companion_overlay(
 
     let is_pinned = app.offline_modal.is_pinned;
     let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id("photocraft-companion")
         .with_decorations(false)
         .with_transparent(true)
         .with_resizable(false)
@@ -164,6 +230,7 @@ pub fn launch_plugin_manager(
 
     #[allow(unused_mut)]
     let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_app_id("photocraft-companion")
         .with_inner_size(manager_size)
         .with_position(egui::pos2(manager_pos[0], manager_pos[1]))
         .with_min_inner_size([600.0, 380.0])

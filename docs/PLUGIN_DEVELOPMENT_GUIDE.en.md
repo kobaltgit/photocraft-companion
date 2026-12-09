@@ -2,11 +2,12 @@
 
 Welcome to the **PhotoCraft** extension ecosystem!
 
-PhotoCraft Companion provides an extensible framework for creating and distributing plugins across four primary categories:
+PhotoCraft Companion provides an extensible framework for creating and distributing plugins across five primary categories:
 1. **No-Code Macro (`no_code`)**: Declarative chains of PhotoCraft commands powered by the **Workflow Engine**, featuring context variables, conditionals, and error handling without code compilation;
 2. **Native AI (`native_ai`)**: Local ONNX neural inference (DirectML with automatic CPU fallback, warm session caching, and seamless tiling), pre-commands, Photoshop-style tool variations (**Sub-Actions**), and post-commands;
 3. **Native Algorithm (`native_algorithm`)**: High-performance compiled algorithms (e.g. vector tracing, geometry) with direct canvas output, system clipboard copying, and file export;
-4. **Interactive UI (`interactive_ui`)**: Dedicated Multi-Viewport floating tool palettes, assistants, and color harmony panels powered by declarative widgets and a sandboxed Rhai script engine with bidirectional canvas synchronization (`session.colors`) and echo suppression.
+4. **Interactive UI (`interactive_ui`)**: Dedicated Multi-Viewport floating tool palettes, assistants, and color harmony panels powered by declarative widgets and a sandboxed Rhai script engine with bidirectional canvas synchronization (`session.colors`, `document.selection`, `document.revision`) and echo suppression;
+5. **Script Pipeline (`script`)**: Background multi-stage orchestrators written in **Rhai** (via `entrypoint`) that operate on native Rust handles for images, masks, tensors, ONNX inference (`ai_run_tensors` / `ai_run_image`), and CV utilities (anchor detection decoding, 2D affine alignment, color matching, feathered blending), optionally paired with an `interactive_ui` window triggering execution via IPC `script.execute`.
 
 The companion core is built upon the **Zero-Core Hardcoding** principle: the runtime remains 100% agnostic to individual plugin semantics and declaratively interprets `plugin.json` manifests.
 
@@ -21,13 +22,14 @@ my_plugin/
 ├── plugin.json         # Main declarative manifest (mandatory)
 ├── icon.svg            # Custom vector SVG icon (mandatory)
 ├── README.md           # Plugin documentation and use cases (mandatory)
-├── logic.rhai          # Reactive script logic (mandatory for interactive_ui)
+├── logic.rhai          # Reactive UI logic script (for interactive_ui)
+├── pipeline.rhai       # Background script entrypoint (for script)
 └── LICENSE             # License file (MIT, Apache-2.0, etc.)
 ```
 
 > [!IMPORTANT]
-> **Heavy models (`*.onnx`, weight binaries) are STRICTLY PROHIBITED inside `.pcpl` archives and Git commits!**  
-> Plugin packages must remain lightweight (< 50 KB). Model weights are downloaded automatically by the companion manager using direct `url` links declared in the `"models"` section.
+> **Heavy models (`*.onnx`, external `*.onnx.data` / `*.data` weights) are STRICTLY PROHIBITED inside `.pcpl` archives and Git commits!**  
+> Plugin packages must remain lightweight (< 50 KB). Primary models and companion files (`extra_files`) are downloaded automatically by the companion manager using direct `url` links declared in the `"models"` section.
 
 ---
 
@@ -305,7 +307,58 @@ Interactive tool windows, assistants, and palettes in dedicated Viewports with d
 }
 ```
 
-### 3.5. Metadata and Parameter Internationalization (i18n)
+### 3.5. Script Pipeline (`plugin_type: "script"`)
+Enables multi-stage local AI and computer-vision workflows (such as keypoint detection, affine alignment, secondary neural inference, and feathered compositing) directly via `"entrypoint"` using Rhai scripts backed by native Rust image/mask/tensor handles:
+
+```json
+{
+  "id": "script.photocraft.plugins.multi_stage",
+  "name": "Multi-Stage AI Pipeline",
+  "version": "1.0.0",
+  "description": "Two-stage neural detector and affine refinement pipeline.",
+  "author": "kobaltGIT",
+  "plugin_type": "script",
+  "entrypoint": "pipeline.rhai",
+  "icon": "icon.svg",
+  "models": [
+    {
+      "role": "detector",
+      "name": "detector.onnx",
+      "required": true,
+      "size_mb": 12,
+      "url": "https://huggingface.co/...",
+      "sha256": "..."
+    },
+    {
+      "role": "refiner",
+      "name": "refiner.onnx",
+      "required": false,
+      "size_mb": 200,
+      "url": "https://huggingface.co/...",
+      "sha256": "...",
+      "extra_files": [
+        {
+          "name": "refiner.onnx.data",
+          "size_mb": 420,
+          "url": "https://huggingface.co/...",
+          "sha256": "..."
+        }
+      ]
+    }
+  ]
+}
+```
+
+A `"script"` plugin may also declare `"interactive_ui"` and trigger its background `entrypoint` from the UI script via IPC:
+```rhai
+execute_command("script.execute", #{
+    plugin_id: "script.photocraft.plugins.multi_stage",
+    sub_action_id: (),
+    params: #{ strength: state["strength"] }
+});
+```
+
+### 3.6. Metadata and Parameter Internationalization (i18n)
 
 PhotoCraft Companion automatically detects the active PhotoCraft host language (across all 22 BCP 47 supported languages) and dynamically adapts plugins on the fly.
 
@@ -727,12 +780,12 @@ fn draw_palette_card_on_canvas(colors_list, is_horizontal) {
 
 #### 7.3.5. Rhai Sandbox Guard & Security Boundaries
 To maintain smooth 60 FPS UI rendering and safeguard user host environments, Rhai executes within strict isolation boundaries:
-1. **Operations Quota:** Maximum `100,000` execution operations per hook invocation. Unbounded loops (`while true`) are aborted automatically.
-2. **Call Stack Limit:** Restricted to `64` nested frames to prevent stack overflow.
-3. **OS Isolation:** Rhai scripts have zero access to the host filesystem, system commands, raw sockets, or environment variables. All side effects are mediated exclusively through typed PhotoCraft IPC (`execute_command`) and local raster engine operations (`execute_raster_process`).
+1. **Operations Quota:** Maximum `50,000` operations per `interactive_ui` hook invocation, and `500,000` operations per background `script` entrypoint run. Unbounded loops (`while true`) are aborted automatically.
+2. **Expression & Call Stack Depth:** Restricted to `64` (`set_max_expr_depths(64, 64)`) to prevent stack overflow.
+3. **OS Isolation:** Rhai scripts have zero access to arbitrary host files, OS processes, or environment variables. Editor side effects go through typed PhotoCraft IPC (`execute_command`), while `script` pipelines operate through safe numeric handles over native Rust buffers.
 
 #### 7.3.6. Window Layout Standards (Rule 6.1 Layout Guard)
-* **Precise Dimensions:** Define `window_width` and `window_height` in `plugin.json` to snugly wrap declared widgets, preventing empty black gaps at the bottom.
+* **Precise Dimensions:** Define `default_width` and `default_height` inside `interactive_ui` to snugly wrap declared widgets, preventing empty black gaps at the bottom.
 * **Slider Formatting:** For discrete values (pixels, percentages, angles), set `step: 1.0` — the runtime automatically formats values as pure integers (`0 px`, `30°`) with discrete $\pm 1$ mouse-wheel notches. Continuous parameters (radius, contrast) format with a single decimal (`step: 0.1` $\rightarrow$ `1.5 px`).
 
 ---
@@ -744,7 +797,8 @@ Plugins can subscribe to system editor events via `"ipc_subscriptions"`:
 "ipc_subscriptions": [
   "document.selection",
   "session.colors",
-  "active_layer.image"
+  "active_layer.image",
+  "document.revision"
 ]
 ```
 ### Supported Subscription Topics:
@@ -760,34 +814,56 @@ Plugins can subscribe to system editor events via `"ipc_subscriptions"`:
 3. **`"active_layer.image"` — Live Active Layer Capture:**
    - Asynchronously captures the raster image of the active layer for display in the `image_preview` widget and processing by the local raster engine.
 
+4. **`"document.revision"` — Document Mutation Reactivity:**
+   - Triggers `on_revision(revision, state)` whenever the PhotoCraft document revision increments, allowing interactive tools to refresh previews or invalidate caches cleanly.
+
 ### Interactive Tool Lifecycle Standards (Lifecycle Best Practices):
 - **Zero Data-Loss UX on Reset:** The *Reset* button must reset slider values and checkboxes only in the Companion UI, under no circumstances clearing or destroying the artist's live selection contour on the canvas (`select.loadSelection` is never called). The current canvas contour is committed to the working base as a clean reference point.
 - **Commit-on-Uncheck (Bake):** Unchecking an active modifier step must zero its radius and commit (bake) the current altered canvas shape into the working base alpha channel `__pc_companion_base_sel`.
 
-
-
 ---
 
-## 9. AI Pipeline Specification (`ai` / `AiPipelineConfig`)
+## 9. AI Pipeline Specification (`ai` / `AiPipelineConfig`), Model Weights (`models`), and `script` API
 
-For `native_ai` plugins:
+For `native_ai` plugins (and `ai_run_image` options in `script` pipelines):
 
 * **`task`** (mandatory):
   - `"segmentation_mask"`: object cutouts, depth maps, surface normals;
-  - `"image_to_image"`: pixel-to-pixel transformation (denoising, face restoration);
+  - `"image_to_image"`: pixel-to-pixel transformation (denoising, face restoration, stylization);
   - `"super_resolution"`: upscale resolution (Real-ESRGAN);
   - `"inpainting"`: object deletion and generative fill (LaMa).
 * **`input_size`** (optional): model input resolution (e.g. `518` for Depth Anything V2, `1024` for RMBG-1.4). Default `1024`.
 * **`normalize`** (optional):
   - `"zero_to_one"`: `[0.0, 1.0]`;
-  - `"centered"`: `(pixel / 255.0 - 0.5) / 1.0`;
+  - `"centered"`: `pixel / 255.0 - 0.5`;
+  - `"minus_one_to_one"`: `(pixel / 255.0) * 2.0 - 1.0` (`[-1.0, 1.0]`);
   - `"raw_255"`: `[0.0, 255.0]`;
   - `"image_net"`: ImageNet standardization.
 * **`output_type`** (optional):
   - `"alpha_cutout"` (default): transparent cutout pasted in-place;
   - `"grayscale_layer"`: 8-bit grayscale layer (depth maps, saliency).
+* **`execution_provider`** (optional):
+  - `"auto"` (default): DirectML GPU with automatic CPU fallback;
+  - `"cpu"`: force CPU execution (recommended for models with DirectML-incompatible ops such as LaMa FFC);
+  - `"direct_ml"`: request DirectML explicitly.
+* **`pad_multiple`** (optional): reflection-pad (`reflect_pad_rgba`) inputs to a multiple of `N` before inference and crop `pad * scale` back afterwards (useful for U-Net/transformer architectures requiring dimensions divisible by `8`, `32`, or `64`).
+* **`blend_strength`** (optional): RGB blend factor (`0.0..=1.0`) with the source image while preserving source alpha.
 * **`scale`** (optional): magnification factor for `super_resolution` (`2` or `4`).
-* **`tile_size`** and **`tile_pad`** (optional): tile parameters for large canvas processing. The runtime automatically caches DirectML/CPU sessions across all tiles, accelerating inference up to 25x.
+* **`tile_size`** and **`tile_pad`** (optional): tile parameters for large canvas processing (automatically aligned to `pad_multiple` when set). The runtime caches DirectML/CPU sessions across tiles.
+
+### 9.1. Model Weights & External `.onnx.data` Contract (`models`)
+Each entry in `"models"` supports:
+* **`role`** (recommended for `script` and multi-model plugins): logical role identifier (e.g. `"detector"`, `"refiner"`, `"primary"`). Models are looked up strictly by `role`, never by hardcoded filenames.
+* **`name`**, **`required`**, **`size_mb`**, **`url`**, **`sha256`**: safe basename (no `/`, `\`, or `..`), requirement flag, size, HTTPS URL, and 64-char hex SHA-256 checksum. If a plugin declares only `"required": false` models, execution is permitted without them.
+* **`extra_files`** (optional): companion weight files (such as `model.onnx.data`) structured as `{ "name", "size_mb", "url", "sha256" }`.
+  - Resolution requires the primary file and all `extra_files` to coexist in the same directory (`plugins/<id>/models/`, `PhotoCraftData/plugins/<id>/models/`, etc.).
+  - Companion Manager downloads `[main, ...extra_files]` sequentially via `.part` staging with SHA-256 verification and monotonic combined progress.
+
+### 9.2. Native Handle API for `PluginType::Script` (`entrypoint`)
+Background `entrypoint` Rhai scripts expose safe native handles without passing raw pixel arrays into Rhai:
+* **Context & Buffers:** `source_img()`, `selection_mask()`, `has_selection()`, `mask_value_at(mask_h, x, y)`, `sub_action()`, `params()`, `img_width(h)`, `img_height(h)`, `clone_img(h)`, `set_output_img(h)` (must be called before returning).
+* **Role-Based AI:** `has_model(role)`, `ai_run_tensors(role, img_h, opts)` (returns `tensor_h`; accepts `normalize`, `execution_provider`), `ai_run_image(role, img_h, opts)` (returns `img_h`; accepts `task`, `scale`, `tile_size`, `tile_pad`, `normalize`, `execution_provider`, `pad_multiple`, `blend_strength`).
+* **Native CV Primitives:** `reflect_pad(img_h, multiple) -> #{ img, pad_left, pad_top }`, `crop_img(img_h, x, y, w, h)`, `decode_anchors(tensor_h, cfg)`, `solve_affine(src_pts, dst_pts)`, `invert_affine(m)`, `warp_affine(img_h, inv_m, w, h)`, `match_color(ref_h, target_h)`, `blend_affine(base_h, patch_h, m, strength, feather, mask_h)`.
 
 ---
 
@@ -815,7 +891,7 @@ Every plugin directory in `plugins/<id>/` **must contain a `README.md`**.
 ### `README.md` Requirements:
 1. **Bilingual:** Synchronous English and Russian sections.
 2. **Practical Use Cases:** At least 2 practical workflows in PhotoCraft.
-3. **Weight Links:** Direct download links for reproducible downloads.
+3. **Weight Links:** Mandatory for `native_ai` and `script` plugins declaring `models`: direct Hugging Face / GitHub Releases links for primary weights and any `extra_files` (`.onnx.data`).
 
 ---
 
@@ -828,8 +904,9 @@ cargo run --package plugin_validator -j 1 -- --validate plugins --build-registry
 ```
 
 The validator automatically:
-- Validates `plugin.json` syntax and mandatory fields;
+- Validates `plugin.json` syntax, mandatory fields, `models`, and `extra_files` URLs/SHA-256 hashes;
+- Compiles Rhai scripts (`interactive_ui.script` and `entrypoint` for `script` plugins) with depth limit `(64, 64)`;
 - Verifies pure vector `icon.svg` compliance;
-- Verifies bilingual `README.md` structure;
-- Compiles `.pcpl` packages into `dist/`;
+- Verifies bilingual `README.md` structure and weight/auxiliary links;
+- Compiles lightweight `.pcpl` packages into `dist/` (excluding `.onnx`, `.bin`, `.safetensors`, `.data`);
 - Synchronizes plugin catalog tables in `README.md` and `README.ru.md`.

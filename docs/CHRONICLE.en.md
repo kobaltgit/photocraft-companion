@@ -4908,3 +4908,107 @@ A thorough audit of the application lifecycle in protected Windows environments 
   - `raster_engine`: 16 tests.
 * Plugin validator verified all 16 plugins with zero errors (`--skip-network`).
 * Synchronously updated `docs/CHECKLIST.md` (Stage 131), `docs/BUGS_AND_ISSUES.md` (BUG-131), release notes `docs/RELEASE_NOTES_v2.2.6.md`, and bilingual chronicle.
+
+---
+
+## [2026-12-03 13:10] Chapter 141: Universal AI/CV Pipelines, External `.onnx.data` Weights, and `PluginType::Script` Runtime (SPEC-008 / BUG-132)
+
+*Time: December 3, 2026, 13:10 (~55 minutes)*
+
+In this session we did not add any new plugin inside `plugins/` — all effort went directly into the runtime foundation (`008-universal-ai-pipelines-and-external-weights`). When plugins start needing external companion weight files next to `.onnx` and multi-stage computer vision pipelines with detection, affine alignment, and feathered blending, it is tempting to patch a few quick `if` branches straight into core. Under our rules, that is a dead end: the core must stay a neutral runtime, while complex workflows belong to declarative contracts and isolated scripts.
+
+### Why It Needed Foundation Work
+Reviewing the design and inspecting the branch `feat/universal-ai-pipelines-and-external-weights` line by line exposed several edge cases that toy tests easily miss:
+1. **Optional-only model manifests (`required_models_installed()`):** Previously, when a plugin declared only optional models (`required: false`), `required_models_installed()` fell back to `all_models_installed()`, falsely blocking execution unless optional weights were present.
+2. **External `.onnx.data` weight files:** Larger models often ship as pairs (`model.onnx` + `model.onnx.data`). Discovery, validation, and the download manager all had to treat the primary model and its `extra_files` as a single atomic unit in the same directory with SHA-256 verification and monotonic combined progress, while `.gitignore` and the packager keep `.data` weights out of Git and `.pcpl` archives.
+3. **File size discipline:** During implementation several files (`cv_ops.rs`, `script_runtime/host_api.rs`, `dispatcher.rs`, `overlay_ui/src/manager/`) grew past the 500-line soft cap, so decomposing them into focused sub-modules kept the architecture clean and compliant with `file_size_lint_test`.
+
+### What Was Implemented
+1. **Core Contracts (`crates/core_contracts`)**:
+   - Extracted `plugin/context.rs` with `params` support on `PluginContext` and added `ScriptPluginFactory` for `PluginType::Script` in `registry.rs`.
+   - Added `ModelAuxFile`, `extra_files`, `is_safe_model_filename`, co-located file validation in `is_model_installed`, and `PhotoCraftData/plugins/<id>/models` lookup.
+   - Added `NormalizationMode::MinusOneToOne`, `pad_multiple`, and `blend_strength` to `pipeline.rs`.
+2. **CV Operations & AI Engine (`crates/ai_engine`)**:
+   - Created modular `src/cv_ops/{mod,tensor,anchors,affine}.rs`: unified channel normalization, `reflect_pad_rgba`, `crop_rgba`, `blend_rgb_preserving_alpha`, multi-stride `decode_anchor_detections` with NMS, 2D affine solvers/warping/blending, and `match_color_stats`.
+   - Added `resolve_model_with_aux`, `run_named_tensors` with DirectML -> CPU fallback, zero-dimension guards in `tiling.rs`, and scale-aware cropping for `pad_multiple`.
+3. **`PluginType::Script` Runtime (`crates/companion_app/src/script_runtime/`)**:
+   - Instead of marshaling raw pixel arrays across Rhai, scripts pass lightweight integer handles backed by `ScriptSessionStore` (`source_img`, `selection_mask`, `ai_run_tensors`, `ai_run_image`, `decode_anchors`, `solve_affine`, `warp_affine`, `match_color`, `blend_affine`, `set_output_img`), keeping heavy math in native Rust.
+   - Added non-blocking `script.execute` IPC dispatching in `dispatcher.rs` and `script_runtime/ipc.rs`, releasing the `PluginRegistry` lock during execution and guaranteeing `set_busy(false)` cleanup on all error paths.
+4. **Overlay UI & Plugin Validator (`crates/overlay_ui`, `crates/plugin_validator`, `.gitignore`)**:
+   - Extracted `manager/model_download.rs` for sequential atomic `[main, ...extra_files]` downloads with `.part` staging, SHA-256 verification, and continuous progress/speed reporting.
+   - Split model installation caching into all-vs-required in `manager/cache.rs`, normalized `#sub_action` action IDs in `overlay/app.rs`, and added `extra_files`, combined `size_mb > 0` checks, and `PluginType::Script` badges/filters in Store UI.
+   - Extended `plugin_validator` to verify `extra_files` safety/URLs/checksums, compile Rhai entrypoints with bounded expression depths, and check weight links in plugin `README.md` files.
+
+### Outcome & Line-by-Line Audit
+A strict rule for this branch was checking every subagent contribution line by line rather than trusting test summaries. That audit paid off immediately by catching a duplicate helper in `dispatcher.rs` and ensuring clean module splits across `cv_ops/` and `script_runtime/`. Formatting, all workspace unit/integration/lint suites under `RUSTFLAGS='-D warnings'` and Resource Guard (`-j 1`), and full plugin catalog validation all pass cleanly.
+
+---
+
+## [2026-12-04 01:15] Chapter 142: Safe ONNX Runtime Loader for Linux/macOS, Single-Instance IPC & Native Wayland Fixes (SPEC-009 / BUG-133)
+
+*Time: December 4, 2026, 01:15 (~40 minutes)*
+
+Testing **PhotoCraft Companion** on Fedora KDE (native Wayland) and auditing the macOS packaging scripts surfaced four platform-level issues that remained hidden on Windows. Left unaddressed, AI plugins aborted with `SIGABRT` when no local ONNX Runtime shared library was present, repeated launches spawned duplicate processes, the Linux tray icon stayed unresponsive, and Wayland windows lacked icons or left ghost surfaces when minimized to tray.
+
+### Root Causes
+1. **Blind `ort::init()` in `ai_engine/src/loader.rs`:** When `libonnxruntime.so` / `libonnxruntime.dylib` was missing on disk, the loader fell back to `ort::init()`, triggering a hard `SIGABRT` inside `ort::setup_api()` instead of returning a structured error. Meanwhile, `scripts/package_release.sh` did not download or bundle ONNX Runtime for Linux or macOS at all.
+2. **No Single-Instance Lock or `--daemon` Wakeup:** Launching a second binary spawned a duplicate process, while the `--daemon` loop slept for `500 ms` and handled only `tray_exit`, ignoring `tray_toolbar`, `tray_manager`, and left-clicks.
+3. **Unpumped GTK Event Queue on Linux:** Without draining `gtk::main_iteration_do(false)` on the main thread, `libappindicator3` / `tray-icon` could not register or service tray events in either `--daemon` or `eframe` mode.
+4. **Missing Wayland App Identity & Minimize Handling:** Without `.with_app_id("photocraft-companion")`, `StartupWMClass=photocraft-companion`, and a user `.desktop` entry, the Wayland compositor could not match windows to the app icon, and sending only `Visible(false)` left a ghost window on hide.
+
+### What Was Implemented
+1. **Safe Loader & Packaging (`crates/ai_engine/src/loader.rs`, `tests.rs`, `scripts/package_release.sh`)**:
+   - Extracted pure helpers `onnxruntime_search_candidates()` and `find_onnxruntime_in_candidates()` covering `ORT_DYLIB_PATH`, `exe_dir`, `Contents/Frameworks`, `/usr/share/photocraft-companion`, standard Linux system paths (`libonnxruntime.so`, `libonnxruntime.so.1`), and `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH` / `PATH`.
+   - Removed the blind `ort::init()` fallback, returning `Err(CompanionError::AiEngine(...))` with the list of checked candidate paths instead.
+   - Updated `package_release.sh` to fetch compatible `Microsoft.ML.OnnxRuntime` (`1.24.4` for `ort 2.0.0-rc.13`) into portable, `.deb`, and `.app` bundles while stripping any local `*.onnx` weights.
+2. **Single-Instance IPC & Linux Desktop (`crates/companion_app/src/{single_instance,linux_desktop,main}.rs`)**:
+   - Added local TCP IPC (`SHOW\n` / `MANAGER\n` -> `OK\n` on `127.0.0.1:<port>` via `companion.instance.port`) before GTK/tray/plugin initialization, plus clean `--daemon` -> GUI wakeup transitions.
+   - Added `ensure_user_desktop_entry()` for portable Linux `.desktop`/`.svg` registration and `pump_gtk_events()`.
+3. **Wayland & Tray Integration (`crates/overlay_ui/`)**:
+   - Added `OverlayLaunchExtras` and `launch_companion_overlay_with_extras` (`main_thread_tick`, `restore_toolbar_flag`, `open_manager_flag`), `Minimized(true)` before `Visible(false)` on Linux, and `.with_app_id("photocraft-companion")` across all 7 `ViewportBuilder` sites.
+
+### Outcome
+All changes were verified on Fedora Linux (with Rust 1.100.1 and GTK/Wayland/AppIndicator `-devel` packages installed): `cargo fmt --all -- --check`, full `cargo test --workspace -j 1`, all architecture/UI linters, `plugin_validator` (16/16 plugins), and `bash -n scripts/package_release.sh` all passed cleanly.
+
+---
+
+## [2026-12-05 11:35] Chapter 143: Autonomous NAFNet Deblurring AI Plugin `ai_deblur` (SPEC-010)
+
+*Time: December 05, 2026, 11:35 (~10 min)*
+
+After reinforcing the runtime foundation in the previous chapters — universal AI pipelines, `pad_multiple`, and the safe cross-platform ONNX Runtime loader — it was the ideal moment to put our **Zero-Core Hardcoding** principle to a real-world test. The goal was straightforward: ship a full-featured local motion-blur and soft-focus restoration tool powered by **NAFNet**, without touching a single line of Rust code inside `crates/`.
+
+### Design & Spec-Kit SDD
+1. **Specification First:** Following the Spec-Kit SDD workflow, we authored `spec.md`, `plan.md`, and `tasks.md` under `.specify/specs/010-ai-deblur-plugin/` to lock down contracts, constraints, and acceptance criteria before creating assets.
+2. **Tiling & Grid Alignment:** NAFNet requires spatial dimensions divisible by `32` and benefits from overlapping tiles on high-resolution photos to keep memory usage predictable. All required knobs were already available declaratively in `ai_engine`:
+   - `AiTask::ImageToImage` (`"task": "image_to_image"`);
+   - `NormalizationMode::ZeroToOne` (`"normalize": "zero_to_one"`);
+   - `pad_multiple: 32`, `tile_size: 512`, `tile_pad: 64`, `blend_strength: 1.0`, `execution_provider: "auto"`.
+3. **Artist Workflow:** Some users want a quick in-place sharpness fix on the active layer, while others prefer a separate layer for masking or opacity blending. Using `sub_actions` keeps the toolstrip clean while offering both workflows out of the box.
+
+### What Was Implemented
+1. **Autonomous `plugins/ai_deblur/` Package (0 lines changed in `crates/`):**
+   - Configured `plugin.json` to use `opencv/deblurring_nafnet` (`deblurring_nafnet_2025may.onnx`, 88 MB, `role: "primary"`, `required: true`) with verified SHA-256.
+   - Added two `sub_actions`: `Deblur In-Place` (merging back into the source layer declaratively via `layer.mergeDown`) and `Deblur to New Layer`.
+   - Added a strict vector `icon.svg` and a bilingual `README.md` with practical use cases and direct Hugging Face weight links.
+2. **Full Localization:** Manifest metadata and `sub_actions` are localized across all 7 supported languages (`en`, `ru`, `de`, `fr`, `es`, `ja`, `zh-hans`).
+3. **Validation & Catalog Sync:** Verified via `plugin_validator` with a live Hugging Face URL check, and updated the plugin showcase tables in both `README.md` and `README.ru.md`.
+
+### Outcome
+The `ai_deblur` plugin (`010-ai-deblur-plugin`) works out of the box purely through declarative contracts, proving the maturity of the universal runtime: zero Rust core edits, clean validation, 7-language localization, and synchronized repository catalogs.
+
+---
+
+## [2026-12-09 13:20] Chapter 144: Rotating File Logging and v2.2.8 Release Preparation
+
+*Time: December 09, 2026, 13:20 (~5 minutes)*
+
+While investigating issue #24 (PhotoCraft and Companion crashing with GPU device lost `0x887A0005` when triggering `lama_inpaint`), we noticed that Windows GUI builds did not persist Companion's own logs anywhere: `tracing_subscriber::fmt::init()` only wrote to `stderr`, which is discarded when launched without a console.
+
+### What Was Implemented
+1. **File Logging (`crates/companion_app/src/logging.rs`, `main.rs`):**
+   - Added `logging.rs` writing `tracing_subscriber` output simultaneously to `stderr` (ANSI) and `<data_dir>/logs/companion.log` (plain text without ANSI codes), honoring `RUST_LOG` (defaulting to `info`).
+   - Added startup log rotation: when `companion.log` reaches 2 MB, it is rotated to `companion.1.log`.
+   - Installed a `std::panic::set_hook` to capture panics in the log file via `tracing::error!`.
+2. **v2.2.8 Release Preparation:**
+   - Bumped the version from `2.2.7` to `2.2.8` across `Cargo.toml`, `Info.plist`, `installer.iss`, `package_release.ps1`, and `package_release.sh`, bundling the new `ai_deblur` plugin.

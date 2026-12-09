@@ -22,7 +22,10 @@ env/
 *.pt
 *.pth
 plugins/**/models/*.onnx
+plugins/**/models/*.data
 PhotoCraftData/models/*.onnx
+PhotoCraftData/models/*.data
+*.onnx.data
 *.pcpl
 
 # Logs and Debug

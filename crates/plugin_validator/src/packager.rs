@@ -42,6 +42,7 @@ pub fn package_lightweight_pcpl(plugin_dir: &Path, output_path: &Path) -> Result
                         || ext_lower == "bin"
                         || ext_lower == "safetensors"
                         || ext_lower == "part"
+                        || ext_lower == "data"
                     {
                         continue;
                     }

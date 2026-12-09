@@ -19,8 +19,8 @@ pub use icons::{
 pub use manager::{ActiveTab, PluginManagerApp};
 pub use offline_modal::OfflineModalApp;
 pub use overlay::{
-    create_tray_menu, launch_companion_overlay, launch_plugin_manager, tray_t, CompanionOverlayApp,
-    OverlayBar,
+    create_tray_menu, launch_companion_overlay, launch_companion_overlay_with_extras,
+    launch_plugin_manager, tray_t, CompanionOverlayApp, OverlayBar, OverlayLaunchExtras,
 };
 pub use store::{
     StoreCategoryFilter, StoreEvent, StoreLoadStatus, StorePluginEntry, StoreRegistry, StoreState,

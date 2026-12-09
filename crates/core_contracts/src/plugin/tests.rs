@@ -1,4 +1,7 @@
 use super::*;
+use crate::DocumentInfo;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 #[test]
 fn test_plugin_result() {
@@ -56,6 +59,7 @@ fn test_plugin_manifest_model_installed() {
                 size_mb: Some(1),
                 url: None,
                 sha256: None,
+                extra_files: vec![],
             },
             ModelRequirement {
                 role: Some("secondary".to_string()),
@@ -64,6 +68,7 @@ fn test_plugin_manifest_model_installed() {
                 size_mb: None,
                 url: None,
                 sha256: None,
+                extra_files: vec![],
             },
         ],
         action_id: None,
@@ -111,6 +116,7 @@ fn test_plugin_manifest_model_installed() {
         size_mb: None,
         url: None,
         sha256: None,
+        extra_files: vec![],
     };
     assert!(manifest.is_model_installed(&flat_req));
 
@@ -124,6 +130,7 @@ fn test_plugin_manifest_model_installed() {
         size_mb: None,
         url: None,
         sha256: None,
+        extra_files: vec![],
     };
     assert!(!manifest.is_model_installed(&zero_req));
 
@@ -136,6 +143,7 @@ fn test_plugin_manifest_model_installed() {
         size_mb: None,
         url: None,
         sha256: None,
+        extra_files: vec![],
     };
     assert!(!manifest.is_model_installed(&part_req));
 
@@ -248,6 +256,7 @@ fn test_plugin_cannot_use_another_plugin_model() {
             size_mb: Some(10),
             sha256: None,
             url: Some("https://example.com/isolated_model.onnx".to_string()),
+            extra_files: vec![],
         }],
         plugin_dir: Some(plugin_b.clone()),
         ..Default::default()
@@ -805,4 +814,159 @@ fn test_dynamic_badge_state_roundtrip() {
     assert!(badge.is_pulsing);
     assert_eq!(badge.pulse_color_rgba, [255, 100, 50, 255]);
     assert_eq!(badge.label.as_deref(), Some("LIVE"));
+}
+
+#[test]
+fn test_extra_files_requires_same_directory_and_safe_names() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "extra_files_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let models_dir = temp_dir.join("models");
+    std::fs::create_dir_all(&models_dir).unwrap();
+
+    std::fs::write(models_dir.join("model.onnx"), b"onnx header").unwrap();
+    // Put aux file in flat temp_dir (different directory from models_dir!)
+    std::fs::write(temp_dir.join("model.onnx.data"), b"weights").unwrap();
+
+    let manifest = PluginManifest {
+        id: "test.extra_files".to_string(),
+        name: "Extra Files".to_string(),
+        plugin_type: PluginType::NativeAi,
+        models: vec![ModelRequirement {
+            role: Some("primary".to_string()),
+            name: "model.onnx".to_string(),
+            required: true,
+            size_mb: Some(100),
+            url: Some("https://example.com/model.onnx".to_string()),
+            sha256: None,
+            extra_files: vec![ModelAuxFile {
+                name: "model.onnx.data".to_string(),
+                size_mb: Some(250),
+                url: Some("https://example.com/model.onnx.data".to_string()),
+                sha256: None,
+            }],
+        }],
+        plugin_dir: Some(temp_dir.clone()),
+        ..Default::default()
+    };
+
+    // Must be false because model.onnx is in models/ while model.onnx.data is in flat dir
+    assert!(!manifest.is_model_installed(&manifest.models[0]));
+
+    // Zero-byte aux file in models_dir must also fail
+    std::fs::write(models_dir.join("model.onnx.data"), b"").unwrap();
+    assert!(!manifest.is_model_installed(&manifest.models[0]));
+
+    // Valid non-empty aux file in same models_dir must pass
+    std::fs::write(models_dir.join("model.onnx.data"), b"external weights").unwrap();
+    assert!(manifest.is_model_installed(&manifest.models[0]));
+
+    // Path traversal in extra_files must be rejected
+    let unsafe_req = ModelRequirement {
+        extra_files: vec![ModelAuxFile {
+            name: "../escape.data".to_string(),
+            size_mb: None,
+            url: None,
+            sha256: None,
+        }],
+        ..manifest.models[0].clone()
+    };
+    assert!(!manifest.is_model_installed(&unsafe_req));
+    assert!(!is_safe_model_filename("   "));
+    assert!(!is_safe_model_filename("../a.data"));
+    assert!(is_safe_model_filename("model.onnx.data"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_required_models_installed_true_when_only_optional_models_present() {
+    let manifest = PluginManifest {
+        id: "test.optional_only".to_string(),
+        name: "Optional Models Only".to_string(),
+        plugin_type: PluginType::Script,
+        models: vec![ModelRequirement {
+            role: Some("optional_refiner".to_string()),
+            name: "missing_optional.onnx".to_string(),
+            required: false,
+            size_mb: Some(10),
+            url: None,
+            sha256: None,
+            extra_files: vec![],
+        }],
+        plugin_dir: Some(PathBuf::from("nonexistent_dir_12345")),
+        ..Default::default()
+    };
+
+    assert!(!manifest.all_models_installed());
+    assert!(manifest.required_models_installed());
+}
+
+#[test]
+fn test_pipeline_minus_one_to_one_pad_multiple_and_blend_strength_roundtrip() {
+    let json_data = r#"{
+        "task": "image_to_image",
+        "normalize": "minus_one_to_one",
+        "pad_multiple": 64,
+        "blend_strength": 0.75
+    }"#;
+    let cfg: AiPipelineConfig = serde_json::from_str(json_data).unwrap();
+    assert_eq!(cfg.normalize, Some(NormalizationMode::MinusOneToOne));
+    assert_eq!(cfg.pad_multiple, Some(64));
+    assert_eq!(cfg.blend_strength, Some(0.75));
+}
+
+#[test]
+fn test_plugin_context_with_params() {
+    let ctx = PluginContext::new(
+        DocumentInfo::default(),
+        PathBuf::from("models"),
+        PathBuf::from("plugins/demo"),
+        Arc::new(DummyBridge),
+    )
+    .with_params(Some(serde_json::json!({"strength": 0.8})));
+
+    assert_eq!(
+        ctx.params
+            .as_ref()
+            .and_then(|v| v.get("strength"))
+            .and_then(|v| v.as_f64()),
+        Some(0.8)
+    );
+}
+
+struct DummyBridge;
+
+#[async_trait::async_trait]
+impl BridgeOperations for DummyBridge {
+    async fn execute_command(
+        &self,
+        _command: &str,
+        _params: serde_json::Value,
+    ) -> crate::Result<serde_json::Value> {
+        Ok(serde_json::json!({}))
+    }
+    async fn copy_active_layer_image(&self) -> crate::Result<image::RgbaImage> {
+        Ok(image::RgbaImage::new(1, 1))
+    }
+    async fn paste_image_in_place(
+        &self,
+        _image: &image::RgbaImage,
+    ) -> crate::Result<serde_json::Value> {
+        Ok(serde_json::json!({}))
+    }
+    async fn rename_layer(
+        &self,
+        _layer_id: u64,
+        _new_name: &str,
+    ) -> crate::Result<serde_json::Value> {
+        Ok(serde_json::json!({}))
+    }
+    async fn get_document_info(&self) -> crate::Result<DocumentInfo> {
+        Ok(DocumentInfo::default())
+    }
 }

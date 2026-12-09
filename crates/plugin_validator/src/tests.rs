@@ -180,6 +180,7 @@ Awesome AI plugin description for tests.
             size_mb: Some(50),
             url: Some("https://example.com/my_model.onnx".to_string()),
             sha256: None,
+            extra_files: vec![],
         }],
         action_id: None,
         name_ru: None,
@@ -248,6 +249,7 @@ Awesome AI plugin description for tests.
             size_mb: Some(50),
             url: Some("https://example.com/my_model.onnx".to_string()),
             sha256: None,
+            extra_files: vec![],
         }],
         action_id: None,
         name_ru: None,
@@ -316,6 +318,7 @@ Awesome AI plugin description for tests.
             size_mb: Some(50),
             url: Some("https://example.com/my_model.onnx".to_string()),
             sha256: None,
+            extra_files: vec![],
         }],
         action_id: None,
         name_ru: None,
@@ -496,6 +499,107 @@ fn test_validate_sub_actions_success_and_invalid() {
         .unwrap_err()
         .to_string()
         .contains("Sub-action has empty 'id'"));
+
+    let _ = fs::remove_dir_all(tmp_dir);
+}
+
+#[test]
+fn test_packager_excludes_onnx_and_data_weights() {
+    let tmp_dir = std::env::temp_dir().join("test_packager_excludes_data");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let plugin_dir = tmp_dir.join("plugin");
+    let models_dir = plugin_dir.join("models");
+    fs::create_dir_all(&models_dir).unwrap();
+
+    fs::write(
+        plugin_dir.join("plugin.json"),
+        r#"{"id":"p","name":"P","version":"1.0","description":"d"}"#,
+    )
+    .unwrap();
+    fs::write(plugin_dir.join("pipeline.rhai"), "let x = 1;").unwrap();
+    fs::write(models_dir.join("weights.onnx"), b"onnx").unwrap();
+    fs::write(models_dir.join("weights.onnx.data"), b"external data").unwrap();
+    fs::write(models_dir.join("weights.onnx.part"), b"part").unwrap();
+
+    let pcpl_path = tmp_dir.join("out.pcpl");
+    crate::packager::package_lightweight_pcpl(&plugin_dir, &pcpl_path).unwrap();
+
+    let file = fs::File::open(&pcpl_path).unwrap();
+    let archive = zip::ZipArchive::new(file).unwrap();
+    let names: Vec<String> = (0..archive.len())
+        .filter_map(|i| archive.name_for_index(i).map(|s| s.to_string()))
+        .collect();
+
+    assert!(names.iter().any(|n| n == "plugin.json"));
+    assert!(names.iter().any(|n| n == "pipeline.rhai"));
+    assert!(!names.iter().any(|n| n.ends_with(".onnx")));
+    assert!(!names.iter().any(|n| n.ends_with(".data")));
+    assert!(!names.iter().any(|n| n.ends_with(".part")));
+
+    let _ = fs::remove_dir_all(tmp_dir);
+}
+
+#[test]
+fn test_validate_script_plugin_and_extra_files() {
+    let tmp_dir = std::env::temp_dir().join("test_validate_script_extra");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    let readme = r#"# Script AI Plugin
+**English:**
+Script orchestrator description.
+### Use Cases:
+- Case 1
+### Model Weights:
+- [m.onnx](https://example.com/m.onnx)
+- [m.onnx.data](https://example.com/m.onnx.data)
+
+**Русский:**
+Описание скрипт-плагина.
+### Практическое применение:
+- Сценарий 1
+### Ссылки на веса модели:
+- [m.onnx](https://example.com/m.onnx)
+- [m.onnx.data](https://example.com/m.onnx.data)
+"#;
+    fs::write(tmp_dir.join("README.md"), readme).unwrap();
+    fs::write(tmp_dir.join("pipeline.rhai"), "let a = 1 + 2;").unwrap();
+
+    let manifest = r#"{
+        "id": "script.demo",
+        "name": "Script Demo",
+        "version": "1.0.0",
+        "description": "Demo",
+        "plugin_type": "script",
+        "entrypoint": "pipeline.rhai",
+        "models": [
+            {
+                "role": "primary",
+                "name": "m.onnx",
+                "required": true,
+                "size_mb": 10,
+                "url": "https://example.com/m.onnx",
+                "extra_files": [
+                    {
+                        "name": "m.onnx.data",
+                        "size_mb": 200,
+                        "url": "https://example.com/m.onnx.data",
+                        "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    }
+                ]
+            }
+        ]
+    }"#;
+    fs::write(tmp_dir.join("plugin.json"), manifest).unwrap();
+
+    let validated = validate_single_plugin(&tmp_dir, true).unwrap();
+    let idx = build_registry_index(&[validated], "https://github.com/test/repo");
+    assert_eq!(idx.plugins[0].models[0].extra_files.len(), 1);
+    assert_eq!(idx.plugins[0].models[0].extra_files[0].name, "m.onnx.data");
+
+    // Broken Rhai syntax must fail validation
+    fs::write(tmp_dir.join("pipeline.rhai"), "let broken = ( ;").unwrap();
+    assert!(validate_single_plugin(&tmp_dir, true).is_err());
 
     let _ = fs::remove_dir_all(tmp_dir);
 }

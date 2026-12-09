@@ -1,8 +1,8 @@
 # Спецификация универсального ядра плагинов (Universal Plugin Core Specification)
 
-Настоящий документ определяет детальную техническую спецификацию трёх перспективных форматов плагинов для расширения системы PhotoCraft Companion: **встроенных безопасных скриптов (Rhai)**, **внешних консольных процессов (CLI)** и **динамически загружаемых библиотек (C-ABI DynLib / `.dll`)**.
+Настоящий документ определяет техническую спецификацию универсальных форматов расширения PhotoCraft Companion: **встроенных безопасных скриптов Rhai (`PluginType::Script` — реализовано)**, а также перспективных контрактов **внешних консольных процессов (`ExternalCli`)** и **динамически загружаемых библиотек (C-ABI DynLib)**.
 
-Документ дополняет базовую спецификацию [`docs/UI_AND_TOOLSTRIP_SPECIFICATION.md`](file:///d:/Projects/active/photocraft-plugins/docs/UI_AND_TOOLSTRIP_SPECIFICATION.md) и генеральный регламент [`docs/AGENTS_MASTER_GUIDE.md`](file:///d:/Projects/active/photocraft-plugins/docs/AGENTS_MASTER_GUIDE.md).
+Документ дополняет [`docs/PLUGIN_DEVELOPMENT_GUIDE.md`](file:///d:/Projects/active/photocraft-plugins/docs/PLUGIN_DEVELOPMENT_GUIDE.md) и генеральный регламент [`docs/AGENTS_MASTER_GUIDE.md`](file:///d:/Projects/active/photocraft-plugins/docs/AGENTS_MASTER_GUIDE.md).
 
 ---
 
@@ -16,27 +16,30 @@ flowchart TD
         Manifest --> Scanner
     end
 
-    subgraph Current ["2. Текущее ядро (Ready 100%)"]
+    subgraph Current ["2. Текущее ядро (Implemented)"]
         NoCode["No-Code Macro Runner (JSON-RPC)"]
-        NativeAi["Native AI / Rust Runner (DirectML / ONNX)"]
+        NativeAi["Native AI Runner (ONNX / DirectML / CPU)"]
+        NativeAlgo["Native Algorithm Runner (VTracer / Raster)"]
+        Rhai["Rhai Script Pipeline (GenericScriptPlugin + Native Handles)"]
         Scanner -->|plugin_type: no_code| NoCode
         Scanner -->|plugin_type: native_ai| NativeAi
+        Scanner -->|plugin_type: native_algorithm| NativeAlgo
+        Scanner -->|plugin_type: script| Rhai
     end
 
-    subgraph UniversalFuture ["3. Перспективное универсальное ядро (Backlog Specification)"]
-        Rhai["Rhai Script Runner (Встроенная Rust-песочница)"]
+    subgraph UniversalFuture ["3. Перспективные расширения (Backlog Specification)"]
         Cli["External CLI Runner (Асинхронный процесс subprocess)"]
         DynLib["C-ABI DynLib Loader (libloading / .dll / .so)"]
-        Scanner -.->|plugin_type: script| Rhai
         Scanner -.->|plugin_type: external_cli| Cli
         Scanner -.->|plugin_type: dynamic_lib| DynLib
     end
 
     subgraph HostBridge ["4. Единый мост PhotoCraft"]
-        Ctx["PluginContext (Document, Layers, Pixels, Bridge Socket 18492)"]
+        Ctx["PluginContext (Document, Params, SubAction, Bridge Socket 18492)"]
         NoCode --> Ctx
         NativeAi --> Ctx
-        Rhai -.-> Ctx
+        NativeAlgo --> Ctx
+        Rhai --> Ctx
         Cli -.-> Ctx
         DynLib -.-> Ctx
     end
@@ -44,55 +47,76 @@ flowchart TD
 
 ---
 
-## 2. Формат 1: Встроенный скриптовый движок Rhai (`PluginType::Script`)
+## 2. Формат 1: Встроенный скриптовый конвейер Rhai (`PluginType::Script` — Реализовано)
 
-### 2.1. Концепция и выбор технологии
-Для легковесной автоматизации и скриптинга без необходимости компиляции выбран язык **Rhai** (v1.19+):
-- **100% безопасный Rust:** не имеет C-зависимостей, не требует внешней сборки (в отличие от Lua/QuickJS), полностью кроссплатформенный (Windows, macOS, Linux, BSD).
-- **Песочница по умолчанию:** в скриптах Rhai по умолчанию нет неконтролируемого доступа к файловой системе или сети; плагин имеет доступ только к тем объектам и методам, которые хост явно предоставил в `Scope` и `Engine`.
-- **Эргономичный синтаксис:** похож на JavaScript / Rust, прост в освоении художниками и техническими дизайнерами.
+### 2.1. Концепция и архитектура (Handle-Based Native Runtime)
+Для многошаговых локальных ИИ- и CV-сценариев без модификации и пересборки ядра Rust в `crates/companion_app/src/script_runtime/` реализован рантайм `GenericScriptPlugin`:
+- **Песочница Rhai (`rhai::Engine`):** чистый безопасный Rust без доступа к произвольным файлам ОС и сети; квоты `set_max_expr_depths(64, 64)` и `set_max_operations(500_000)`.
+- **Лёгкие числовые хендлы (`ScriptSessionStore`):** сырые RGBA-буферы, маски и тензоры никогда не маршалятся поэлементно в Rhai — скрипт передаёт только `i64`-хендлы, а вся математика исполняется нативно в `ai_engine::cv_ops` в фоновом потоке `tokio::task::spawn_blocking`.
+- **Гибрид с UI:** плагин `plugin_type: "script"` может дополнительно объявлять секцию `interactive_ui` и запускать фоновый сценарий из UI-скрипта через IPC `execute_command("script.execute", #{ plugin_id: "...", sub_action_id: ..., params: ... })`.
 
 ### 2.2. Манифест скриптового плагина (`plugin.json`)
 ```json
 {
-  "id": "script.photocraft.invert_and_blend",
-  "name": "Invert & Blend Helper",
+  "id": "script.photocraft.multi_stage_fx",
+  "name": "Multi-Stage Pipeline",
   "version": "1.0.0",
-  "description": "Скриптовое дублирование активного слоя с инверсией и полупрозрачностью.",
+  "description": "Two-stage neural detection and affine enhancement pipeline.",
   "author": "kobaltGIT",
   "plugin_type": "script",
-  "entrypoint": "main.rhai",
-  "default_hotkey": "Ctrl+Shift+I",
-  "icon": "adjust"
+  "entrypoint": "pipeline.rhai",
+  "icon": "icon.svg",
+  "models": [
+    {
+      "role": "detector",
+      "name": "detector.onnx",
+      "required": true,
+      "size_mb": 12,
+      "url": "https://huggingface.co/...",
+      "sha256": "..."
+    },
+    {
+      "role": "enhancer",
+      "name": "enhancer.onnx",
+      "required": false,
+      "size_mb": 200,
+      "url": "https://huggingface.co/...",
+      "sha256": "...",
+      "extra_files": [
+        {
+          "name": "enhancer.onnx.data",
+          "size_mb": 400,
+          "url": "https://huggingface.co/...",
+          "sha256": "..."
+        }
+      ]
+    }
+  ]
 }
 ```
 
-### 2.3. Пример файла скрипта (`main.rhai`)
+### 2.3. Пример файла скрипта (`pipeline.rhai`)
 ```rhai
-// Чтение метаданных документа PhotoCraft
-let doc = get_document();
-print("Обработка документа: " + doc.name + " (" + doc.width + "x" + doc.height + ")");
-
-// Вызов нативных команд редактора из 851 доступных в PhotoCraft
-execute_command("layer.duplicate", #{});
-execute_command("filter.invert", #{});
-execute_command("layer.setOpacity", #{ "opacity": 0.65 });
-
-// Возврат статусного сообщения пользователю
-return "Слой успешно инвертирован и наложен с прозрачностью 65%!";
+let src = source_img();
+let pad = reflect_pad(src, 32);
+let out_h = if has_model("enhancer") {
+    ai_run_image("enhancer", pad.img, #{
+        task: "image_to_image",
+        normalize: "minus_one_to_one",
+        blend_strength: 0.85
+    })
+} else {
+    clone_img(pad.img)
+};
+let cropped = crop_img(out_h, pad.pad_left, pad.pad_top, img_width(src), img_height(src));
+set_output_img(cropped);
 ```
 
-### 2.4. Хост-биндинги в Rust (`RhaiScriptRunner`)
-1. Создание изолированного экземпляра `rhai::Engine`.
-2. Регистрация кастомного типа `DocumentInfo`:
-   - Геттеры: `doc.name`, `doc.width`, `doc.height`, `doc.active_layer`.
-3. Регистрация хост-функций:
-   - `get_document() -> Dynamic`
-   - `execute_command(cmd: &str, params: Map) -> Dynamic`
-   - `rename_layer(layer_id: INT, new_name: &str) -> Dynamic`
-   - `log_info(msg: &str)`
-4. Вызов `engine.eval_file_with_scope::<Dynamic>(&mut scope, script_path)`.
-5. Преобразование результата выполнения в `core_contracts::PluginResult`.
+### 2.4. Зарегистрированный нативный API в `script_runtime::host_api` / `cv_api`
+- **Контекст и буферы:** `source_img()`, `selection_mask()`, `has_selection()`, `mask_value_at(mask_h, x, y)`, `sub_action()`, `params()`, `img_width(h)`, `img_height(h)`, `clone_img(h)`, `set_output_img(h)`.
+- **ИИ-инференс по роли:** `has_model(role)`, `ai_run_tensors(role, img_h, opts)` (возвращает `tensor_h`), `ai_run_image(role, img_h, opts)` (возвращает `img_h`).
+- **Нативные CV-примитивы:** `reflect_pad(img_h, multiple)`, `crop_img(img_h, x, y, w, h)`, `decode_anchors(tensor_h, cfg)`, `solve_affine(src_pts, dst_pts)`, `invert_affine(m)`, `warp_affine(img_h, inv_m, w, h)`, `match_color(ref_h, target_h)`, `blend_affine(base_h, patch_h, m, strength, feather, mask_h)`.
+- **Интеграция с холстом:** по завершении скрипта `GenericScriptPlugin` извлекает результат `take_output_image()`, разворачивает смещение слоя `bake_layer_offset_onto_canvas`, при необходимости вызывает `deselect()`, вставляет слой через `paste_image_in_place` и переименовывает его; далее выполняются `post_commands`.
 
 ---
 
@@ -215,13 +239,14 @@ my_plugin.pcpl (ZIP-архив)
 ├── plugin.json              # Манифест с типом плагина (no_code / native_ai / script / external_cli / dynamic_lib)
 ├── icon.svg                 # Векторная иконка для плавающей панели инструментов
 ├── main.rhai                # (для script плагинов)
-├── tool.exe                 # (для external_cli плагинов)
-├── plugin.dll               # (для dynamic_lib плагинов)
-└── models/                  # (опционально: локальные веса ONNX для нейросетевых плагинов)
-    └── my_model.onnx
+├── README.md                # (обязательно) Двуязычное описание, сценарии и ссылки на веса
+├── tool.exe                 # (для external_cli плагинов — в перспективе)
+└── plugin.dll               # (для dynamic_lib плагинов — в перспективе)
 ```
 
-При установке через Менеджер плагинов ([crates/overlay_ui/src/manager.rs](file:///d:/Projects/active/photocraft-plugins/crates/overlay_ui/src/manager.rs#L354-L370)) распаковщик `install_pcpl`:
-1. Автоматически извлекает манифест, иконки, исполняемые файлы и веса моделей.
+> Тяжёлые веса моделей (`*.onnx`, `*.onnx.data`, `*.data`) в публичные `.pcpl`-архивы **не включаются** и скачиваются Менеджером плагинов по `url` из секции `models` (в том числе в `PhotoCraftData/plugins/<id>/models/`).
+
+При установке через Менеджер плагинов ([crates/overlay_ui/src/manager/mod.rs](file:///d:/Projects/active/photocraft-plugins/crates/overlay_ui/src/manager/mod.rs)) распаковщик `install_pcpl`:
+1. Автоматически извлекает манифест, иконки и скрипты.
 2. Инициализирует соответствующий раннер согласно полю `plugin_type`.
 3. Добавляет кнопку на плавающую панель инструментов с мгновенным динамическим ресайзом.

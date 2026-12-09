@@ -164,10 +164,13 @@ pub fn spawn_session_sync_worker(
                                 if let Some(ref ui_cfg) = m.interactive_ui {
                                     if let Some(ref role) = ui_cfg.auto_run_model_role {
                                         if let Some(model_req) = m.model_by_role(role) {
-                                            if let Some(model_path) = ai_colors.resolve_model_path(
-                                                &model_req.name,
-                                                m.plugin_dir.as_deref(),
-                                            ) {
+                                            if let Some(model_path) = ai_colors
+                                                .resolve_model_with_aux(
+                                                    model_req,
+                                                    m.plugin_dir.as_deref(),
+                                                    Some(&m.id),
+                                                )
+                                            {
                                                 if let Some(ref ai_cfg) = m.ai {
                                                     if let Ok(mut engine) =
                                                         dynamic_engine_colors.lock()

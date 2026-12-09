@@ -16,6 +16,8 @@ pub struct StoreModelInfo {
     pub size_mb: Option<u64>,
     pub url: Option<String>,
     pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_files: Vec<core_contracts::ModelAuxFile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -478,5 +480,42 @@ mod tests {
         assert_eq!(registry.plugins[0].name, "Offline Plugin");
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_store_model_info_extra_files_serde() {
+        let json_data = r#"{
+            "name": "main.onnx",
+            "required": true,
+            "size_mb": 10,
+            "url": "https://example.com/main.onnx",
+            "sha256": null,
+            "extra_files": [
+                {
+                    "name": "main.onnx.data",
+                    "size_mb": 190,
+                    "url": "https://example.com/main.onnx.data",
+                    "sha256": "abc123"
+                }
+            ]
+        }"#;
+        let parsed: StoreModelInfo = serde_json::from_str(json_data).unwrap();
+        assert_eq!(parsed.extra_files.len(), 1);
+        assert_eq!(parsed.extra_files[0].name, "main.onnx.data");
+        assert_eq!(parsed.extra_files[0].size_mb, Some(190));
+
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        assert!(serialized.contains("extra_files"));
+
+        let no_extra = StoreModelInfo {
+            name: "small.onnx".to_string(),
+            required: false,
+            size_mb: None,
+            url: None,
+            sha256: None,
+            extra_files: Vec::new(),
+        };
+        let serialized_empty = serde_json::to_string(&no_extra).unwrap();
+        assert!(!serialized_empty.contains("extra_files"));
     }
 }

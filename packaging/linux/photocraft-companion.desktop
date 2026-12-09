@@ -8,6 +8,7 @@ Icon=photocraft-companion
 Terminal=false
 Categories=Graphics;2DGraphics;RasterGraphics;Photography;
 StartupNotify=true
+StartupWMClass=photocraft-companion
 Actions=Manager;Daemon;
 
 [Desktop Action Manager]

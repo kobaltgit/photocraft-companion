@@ -82,6 +82,8 @@ impl Plugin for NoCodePlugin {
 pub type AiPluginFactory = Arc<dyn Fn(&PluginManifest) -> Result<Arc<dyn Plugin>> + Send + Sync>;
 pub type AlgorithmPluginFactory =
     Arc<dyn Fn(&PluginManifest) -> Result<Arc<dyn Plugin>> + Send + Sync>;
+pub type ScriptPluginFactory =
+    Arc<dyn Fn(&PluginManifest) -> Result<Arc<dyn Plugin>> + Send + Sync>;
 
 /// Registry that scans, loads, and manages all plugins in the system
 pub struct PluginRegistry {
@@ -90,6 +92,7 @@ pub struct PluginRegistry {
     plugins_dir: PathBuf,
     ai_factory: Option<AiPluginFactory>,
     algorithm_factory: Option<AlgorithmPluginFactory>,
+    script_factory: Option<ScriptPluginFactory>,
 }
 
 impl PluginRegistry {
@@ -100,6 +103,7 @@ impl PluginRegistry {
             plugins_dir: plugins_dir.as_ref().to_path_buf(),
             ai_factory: None,
             algorithm_factory: None,
+            script_factory: None,
         }
     }
 
@@ -112,6 +116,12 @@ impl PluginRegistry {
     /// Set an algorithm factory hook to instantiate NativeAlgorithm plugins dynamically
     pub fn with_algorithm_factory(mut self, factory: AlgorithmPluginFactory) -> Self {
         self.algorithm_factory = Some(factory);
+        self
+    }
+
+    /// Set a script factory hook to instantiate Script plugins dynamically
+    pub fn with_script_factory(mut self, factory: ScriptPluginFactory) -> Self {
+        self.script_factory = Some(factory);
         self
     }
 
@@ -230,7 +240,31 @@ impl PluginRegistry {
                                             "Found Script plugin manifest: {} [{}]",
                                             manifest.name, manifest.id
                                         );
-                                        self.manifests.push(manifest);
+                                        if !self.plugins.contains_key(&manifest.id) {
+                                            if let Some(ref factory) = self.script_factory {
+                                                match factory(&manifest) {
+                                                    Ok(plugin) => {
+                                                        info!(
+                                                            "Dynamically instantiated Script plugin: {} [{}]",
+                                                            manifest.name, manifest.id
+                                                        );
+                                                        self.plugins
+                                                            .insert(manifest.id.clone(), plugin);
+                                                        self.manifests.push(manifest);
+                                                        loaded_count += 1;
+                                                    }
+                                                    Err(e) => {
+                                                        warn!(
+                                                            "Failed to instantiate Script plugin {}: {}",
+                                                            manifest.id, e
+                                                        );
+                                                        self.manifests.push(manifest);
+                                                    }
+                                                }
+                                            } else {
+                                                self.manifests.push(manifest);
+                                            }
+                                        }
                                     }
                                     PluginType::ExternalCli => {
                                         info!(
@@ -445,6 +479,7 @@ mod tests {
             plugin_dir: PathBuf::from("plugins/test"),
             client: mock_bridge.clone(),
             sub_action_id: None,
+            params: None,
         };
 
         let result = plugin.execute(&ctx).await.unwrap();
@@ -497,6 +532,7 @@ mod tests {
             plugin_dir: PathBuf::from("plugins/test"),
             client: mock_bridge,
             sub_action_id: None,
+            params: None,
         };
 
         let result = plugin.execute(&ctx).await;
@@ -574,6 +610,7 @@ mod tests {
             plugin_dir: PathBuf::from("plugins"),
             client: mock_bridge,
             sub_action_id: None,
+            params: None,
         };
 
         let res = registry.execute("unknown.plugin", &ctx).await;
@@ -700,5 +737,50 @@ mod tests {
         registry.reconcile_enabled_state(&[]);
         assert!(registry.manifests[0].enabled);
         assert!(registry.manifests[1].enabled);
+    }
+
+    #[test]
+    fn test_plugin_registry_script_factory() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "registry_script_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let p_script = temp_dir.join("script_plugin");
+        fs::create_dir_all(&p_script).unwrap();
+        fs::write(
+            p_script.join("plugin.json"),
+            r#"{
+                "id": "script.test",
+                "name": "Script Test",
+                "version": "1.0.0",
+                "description": "Test script plugin",
+                "plugin_type": "script",
+                "entrypoint": "pipeline.rhai"
+            }"#,
+        )
+        .unwrap();
+
+        let script_factory: ScriptPluginFactory = Arc::new(|manifest: &PluginManifest| {
+            Ok(Arc::new(MockAlgoPlugin {
+                manifest: manifest.clone(),
+            }))
+        });
+
+        let mut registry = PluginRegistry::new(&temp_dir).with_script_factory(script_factory);
+        let count = registry.scan_and_load().unwrap();
+        assert_eq!(count, 1);
+        assert!(registry.get("script.test").is_some());
+        assert_eq!(registry.list_manifests().len(), 1);
+        assert_eq!(registry.list_manifests()[0].plugin_type, PluginType::Script);
+
+        let mut no_factory_reg = PluginRegistry::new(&temp_dir);
+        let count_no_factory = no_factory_reg.scan_and_load().unwrap();
+        assert_eq!(count_no_factory, 0);
+        assert_eq!(no_factory_reg.list_manifests().len(), 1);
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }
