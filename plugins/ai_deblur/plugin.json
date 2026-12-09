@@ -56,7 +56,7 @@
     "normalize": "zero_to_one",
     "pad_multiple": 32,
     "blend_strength": 1.0,
-    "execution_provider": "auto"
+    "execution_provider": "cpu"
   },
   "models": [
     {
