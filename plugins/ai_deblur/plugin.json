@@ -1,0 +1,93 @@
+{
+  "id": "ai.photocraft.plugins.ai_deblur",
+  "name": "AI Deblur (NAFNet)",
+  "name_ru": "ИИ Устранение смаза (NAFNet)",
+  "version": "1.0.0",
+  "author": "kobaltGIT",
+  "description": "Removes motion blur and out-of-focus softness from the active layer using NAFNet via local ONNX Runtime.",
+  "description_ru": "Устраняет смаз движения и лёгкий расфокус на активном слое с помощью нейросети NAFNet через локальный ONNX Runtime.",
+  "plugin_type": "native_ai",
+  "action_id": "plugin:ai_deblur",
+  "icon": "icon.svg",
+  "input": "active_layer",
+  "output_mode": "new_layer",
+  "post_commands": [],
+  "sub_actions": [
+    {
+      "id": "in_place",
+      "name": "Deblur In-Place",
+      "name_ru": "Устранить смаз (текущий слой)",
+      "icon": "icon.svg",
+      "post_commands": [
+        {
+          "command": "layer.mergeDown",
+          "params": {},
+          "ignore_errors": true,
+          "description": "Merge deblurred result into source layer"
+        }
+      ],
+      "locales": {
+        "de": { "name": "Unschärfe entfernen (Aktuelle Ebene)" },
+        "fr": { "name": "Déflouter (Calque actif)" },
+        "es": { "name": "Desenfocar menos (Capa actual)" },
+        "ja": { "name": "ブレ補正 (現在のレイヤー)" },
+        "zh-hans": { "name": "AI 去模糊 (当前图层)" }
+      }
+    },
+    {
+      "id": "new_layer",
+      "name": "Deblur to New Layer",
+      "name_ru": "Устранить смаз (новый слой)",
+      "icon": "icon_newlayer.svg",
+      "post_commands": [],
+      "locales": {
+        "de": { "name": "Unschärfe entfernen (Neue Ebene)" },
+        "fr": { "name": "Déflouter (Nouveau calque)" },
+        "es": { "name": "Desenfocar menos (Nueva capa)" },
+        "ja": { "name": "ブレ補正 (新規レイヤー)" },
+        "zh-hans": { "name": "AI 去模糊 (新建图层)" }
+      }
+    }
+  ],
+  "ai": {
+    "task": "image_to_image",
+    "tile_size": 512,
+    "tile_pad": 64,
+    "normalize": "zero_to_one",
+    "pad_multiple": 32,
+    "blend_strength": 1.0,
+    "execution_provider": "auto"
+  },
+  "models": [
+    {
+      "role": "primary",
+      "name": "deblurring_nafnet_2025may.onnx",
+      "required": true,
+      "size_mb": 88,
+      "url": "https://huggingface.co/opencv/deblurring_nafnet/resolve/main/deblurring_nafnet_2025may.onnx",
+      "sha256": "07263f416febecce10193dd648e950b22e397cf521eedab1a114ef77b2bc9587"
+    }
+  ],
+  "locales": {
+    "de": {
+      "name": "KI-Deblur (NAFNet)",
+      "description": "Entfernt Bewegungsunschärfe und leichten Fehlfokus auf der aktiven Ebene mit NAFNet über lokales ONNX Runtime."
+    },
+    "fr": {
+      "name": "Défloutage IA (NAFNet)",
+      "description": "Supprime le flou de mouvement et le léger flou de mise au point sur le calque actif via NAFNet et ONNX Runtime."
+    },
+    "es": {
+      "name": "Desenfoque IA (NAFNet)",
+      "description": "Elimina el desenfoque de movimiento y la suavidad fuera de foco de la capa activa con NAFNet mediante ONNX Runtime local."
+    },
+    "ja": {
+      "name": "AI デブラー (NAFNet)",
+      "description": "ローカル ONNX Runtime 上の NAFNet を使用して、アクティブレイヤーの手ブレやピンボケを補正します。"
+    },
+    "zh-hans": {
+      "name": "AI 去模糊 (NAFNet)",
+      "description": "通过本地 ONNX Runtime 使用 NAFNet 去除当前图层的运动模糊和轻微失焦。"
+    }
+  }
+}

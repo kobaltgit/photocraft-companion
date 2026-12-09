@@ -4,7 +4,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-VERSION="2.2.7"
+VERSION="2.2.8"
 # Compatible with ort = "2.0.0-rc.13" (unlike 1.20.0 in package_release.ps1 which caps at ORT API 20)
 ORT_VERSION="${ORT_VERSION:-1.24.4}"
 DIST_DIR="${ROOT_DIR}/dist"

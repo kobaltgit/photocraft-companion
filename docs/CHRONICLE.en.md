@@ -4969,3 +4969,46 @@ Testing **PhotoCraft Companion** on Fedora KDE (native Wayland) and auditing the
 
 ### Outcome
 All changes were verified on Fedora Linux (with Rust 1.100.1 and GTK/Wayland/AppIndicator `-devel` packages installed): `cargo fmt --all -- --check`, full `cargo test --workspace -j 1`, all architecture/UI linters, `plugin_validator` (16/16 plugins), and `bash -n scripts/package_release.sh` all passed cleanly.
+
+---
+
+## [2026-12-05 11:35] Chapter 143: Autonomous NAFNet Deblurring AI Plugin `ai_deblur` (SPEC-010)
+
+*Time: December 05, 2026, 11:35 (~10 min)*
+
+After reinforcing the runtime foundation in the previous chapters — universal AI pipelines, `pad_multiple`, and the safe cross-platform ONNX Runtime loader — it was the ideal moment to put our **Zero-Core Hardcoding** principle to a real-world test. The goal was straightforward: ship a full-featured local motion-blur and soft-focus restoration tool powered by **NAFNet**, without touching a single line of Rust code inside `crates/`.
+
+### Design & Spec-Kit SDD
+1. **Specification First:** Following the Spec-Kit SDD workflow, we authored `spec.md`, `plan.md`, and `tasks.md` under `.specify/specs/010-ai-deblur-plugin/` to lock down contracts, constraints, and acceptance criteria before creating assets.
+2. **Tiling & Grid Alignment:** NAFNet requires spatial dimensions divisible by `32` and benefits from overlapping tiles on high-resolution photos to keep memory usage predictable. All required knobs were already available declaratively in `ai_engine`:
+   - `AiTask::ImageToImage` (`"task": "image_to_image"`);
+   - `NormalizationMode::ZeroToOne` (`"normalize": "zero_to_one"`);
+   - `pad_multiple: 32`, `tile_size: 512`, `tile_pad: 64`, `blend_strength: 1.0`, `execution_provider: "auto"`.
+3. **Artist Workflow:** Some users want a quick in-place sharpness fix on the active layer, while others prefer a separate layer for masking or opacity blending. Using `sub_actions` keeps the toolstrip clean while offering both workflows out of the box.
+
+### What Was Implemented
+1. **Autonomous `plugins/ai_deblur/` Package (0 lines changed in `crates/`):**
+   - Configured `plugin.json` to use `opencv/deblurring_nafnet` (`deblurring_nafnet_2025may.onnx`, 88 MB, `role: "primary"`, `required: true`) with verified SHA-256.
+   - Added two `sub_actions`: `Deblur In-Place` (merging back into the source layer declaratively via `layer.mergeDown`) and `Deblur to New Layer`.
+   - Added a strict vector `icon.svg` and a bilingual `README.md` with practical use cases and direct Hugging Face weight links.
+2. **Full Localization:** Manifest metadata and `sub_actions` are localized across all 7 supported languages (`en`, `ru`, `de`, `fr`, `es`, `ja`, `zh-hans`).
+3. **Validation & Catalog Sync:** Verified via `plugin_validator` with a live Hugging Face URL check, and updated the plugin showcase tables in both `README.md` and `README.ru.md`.
+
+### Outcome
+The `ai_deblur` plugin (`010-ai-deblur-plugin`) works out of the box purely through declarative contracts, proving the maturity of the universal runtime: zero Rust core edits, clean validation, 7-language localization, and synchronized repository catalogs.
+
+---
+
+## [2026-12-09 13:20] Chapter 144: Rotating File Logging and v2.2.8 Release Preparation
+
+*Time: December 09, 2026, 13:20 (~5 minutes)*
+
+While investigating issue #24 (PhotoCraft and Companion crashing with GPU device lost `0x887A0005` when triggering `lama_inpaint`), we noticed that Windows GUI builds did not persist Companion's own logs anywhere: `tracing_subscriber::fmt::init()` only wrote to `stderr`, which is discarded when launched without a console.
+
+### What Was Implemented
+1. **File Logging (`crates/companion_app/src/logging.rs`, `main.rs`):**
+   - Added `logging.rs` writing `tracing_subscriber` output simultaneously to `stderr` (ANSI) and `<data_dir>/logs/companion.log` (plain text without ANSI codes), honoring `RUST_LOG` (defaulting to `info`).
+   - Added startup log rotation: when `companion.log` reaches 2 MB, it is rotated to `companion.1.log`.
+   - Installed a `std::panic::set_hook` to capture panics in the log file via `tracing::error!`.
+2. **v2.2.8 Release Preparation:**
+   - Bumped the version from `2.2.7` to `2.2.8` across `Cargo.toml`, `Info.plist`, `installer.iss`, `package_release.ps1`, and `package_release.sh`, bundling the new `ai_deblur` plugin.

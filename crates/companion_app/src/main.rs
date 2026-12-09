@@ -25,6 +25,7 @@ mod cloud_engine;
 mod discovery;
 mod dispatcher;
 mod linux_desktop;
+mod logging;
 mod raster;
 mod script_runtime;
 mod session_sync;
@@ -36,8 +37,13 @@ mod workflow_engine;
 mod tests;
 
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
-    info!("PhotoCraft Companion starting up on main OS thread...");
+    let data_dir = find_photocraft_data_dir();
+    let log_file_path = logging::init_logging(&data_dir);
+    info!(
+        "PhotoCraft Companion v{} starting up on main OS thread (log: {:?})...",
+        env!("CARGO_PKG_VERSION"),
+        log_file_path
+    );
 
     let args: Vec<String> = std::env::args().collect();
     let is_test_run = args.iter().any(|a| a == "--test" || a == "--benchmark");
@@ -45,7 +51,6 @@ fn main() -> anyhow::Result<()> {
     let mut start_with_manager = args.iter().any(|a| a == "--manager" || a == "-m");
 
     let plugins_dir = find_plugins_dir();
-    let data_dir = find_photocraft_data_dir();
     let restore_toolbar_flag = Arc::new(AtomicBool::new(false));
     let open_manager_flag = Arc::new(AtomicBool::new(false));
     let egui_ctx_holder = Arc::new(std::sync::Mutex::new(None::<overlay_ui::egui::Context>));
