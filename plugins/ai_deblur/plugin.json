@@ -2,7 +2,7 @@
   "id": "ai.photocraft.plugins.ai_deblur",
   "name": "AI Deblur (NAFNet)",
   "name_ru": "ИИ Устранение смаза (NAFNet)",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "kobaltGIT",
   "description": "Removes motion blur and out-of-focus softness from the active layer using NAFNet via local ONNX Runtime.",
   "description_ru": "Устраняет смаз движения и лёгкий расфокус на активном слое с помощью нейросети NAFNet через локальный ONNX Runtime.",
